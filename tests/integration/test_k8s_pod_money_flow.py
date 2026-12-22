@@ -238,3 +238,39 @@ async def test_kill_does_not_sweep_to_a_payout_address_still_in_cooldown(tmp_pat
     finally:
         await sup.shutdown()
         await driver.close()
+
+
+@pytest.mark.asyncio
+async def test_in_process_death_settles_then_sweeps_like_a_pod(tmp_path):
+    """In-process real wallets never paid the platform (``settle`` had no
+    caller) and a kill left the whole balance in the Darwin's wallet; pods
+    did both. The in-process close-out now settles what's owed, then sweeps
+    the rest to the owner's payout address."""
+    from eth_utils import to_checksum_address
+
+    chain = _Chain(opening=10.0)
+    wallets: dict[str, RealWallet] = {}
+
+    def factory(did, clock, vault):
+        wallets[did] = RealWallet(chain, clock=lambda: 0.0, reader=chain,
+                                  fee_address=FEE, confirmations=0)
+        return wallets[did]
+
+    owner = to_checksum_address(OWNER)
+    sup = Supervisor(heartbeat_seconds=0.01, wallet_factory=factory,
+                     persistence_path=str(tmp_path / "p.db"))
+    try:
+        did = (await sup.spawn(opening_usdc=10.0, actor="owner")).darwin_id
+        await sup.set_payout_address(did, address=owner, actor="owner")
+        wallets[did].accrue_harvest_fee(0.5)  # owed to the platform
+        await sup.kill(did, reason="done")
+        for _ in range(300):
+            if sup._audit.entries(action="close_out_sweep", darwin_id=did):  # noqa: SLF001
+                break
+            await asyncio.sleep(0.01)
+        paid = {lg["to"]: lg["amount_usdc"] for lg in chain.logs if lg["from"] == ME}
+        assert paid[FEE] == pytest.approx(0.5)
+        assert paid[owner] == pytest.approx(chain.balances[100] - 0.5, abs=1e-6)
+        assert chain.balance_usdc() == pytest.approx(0.0, abs=1e-6)
+    finally:
+        await sup.shutdown(kill_running=False)

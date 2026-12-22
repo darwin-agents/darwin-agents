@@ -349,6 +349,7 @@ class _Handle:
     # Set by kill() so the drive loop's heartbeat sleep ends at once and the
     # genome halts within one tick, not one heartbeat (doc 09: <= 5s).
     wake: asyncio.Event = field(default_factory=asyncio.Event)
+    settle_at: float = 0.0  # next in-process settlement check (wall clock)
     # "<ExcType>: <msg>" once the drive loop crashed; cleared by resume().
     crashed: str | None = None
     # Paid orders (x402 storefront), when the storefront is on.
@@ -1374,6 +1375,61 @@ class Supervisor:
             "amount": amount, "at": self._clock(), "tx": tx,
             "target": None if settled is None else float(settled) + amount,
         }
+
+    async def _settle_inproc(self, h: _Handle, *, force: bool = False) -> None:
+        """In-process twin of :meth:`_settle_k8s`: pay a real wallet's accrued
+        metering + fees to the fee address (the wallet keeps one settlement in
+        flight). Nothing called this, so in-process Darwins never paid."""
+        settle = getattr(h.stack.wallet, "settle", None)
+        if settle is None or (not force and self._clock() < h.settle_at):
+            return
+        h.settle_at = self._clock() + self._maintenance_interval
+        try:
+            await asyncio.to_thread(
+                settle, min_usdc=1e-6 if force else self._pod_settle_min_usdc,
+            )
+        except Exception as exc:  # noqa: BLE001 - retried next interval
+            self._audit.record(
+                actor="platform.supervisor", action="settlement_failed",
+                darwin_id=h.darwin_id, metadata={"reason": str(exc)[:200]},
+            )
+
+    async def _inproc_close_out(self, h: _Handle) -> None:
+        """In-process twin of :meth:`_k8s_close_out`, run once the genome has
+        halted: settle what's owed, then sweep the rest to the owner's payout
+        address if its cooldown has stood (else it stays harvestable)."""
+        wallet = h.stack.wallet
+        if getattr(wallet, "settle", None) is None:
+            return  # a fake wallet holds no real money
+        await self._settle_inproc(h, force=True)
+        row = self._lifecycle.get(h.darwin_id) if self._lifecycle is not None else None
+        dest = row.payout_address if row is not None else None
+        # ponytail: no retry once the cooldown stands (k8s retries in
+        # maintenance); the owner can still harvest while this process lives.
+        if not dest or self._payout_wait(row) > 0:
+            return
+        try:
+            # Net of what's owed but not yet confirmed: that stays behind.
+            rest = round(float(await asyncio.to_thread(wallet.balance_usdc)), 6)
+            if rest <= 0:
+                return
+            await asyncio.to_thread(
+                wallet.harvest_to_owner,
+                destination=dest, net_usdc=rest, fee_usdc=0.0,
+            )
+            self._audit.record(
+                actor="platform.supervisor", action="close_out_sweep",
+                darwin_id=h.darwin_id,
+                metadata={"destination": dest, "amount_usdc": rest},
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._audit.record(
+                actor="platform.supervisor", action="close_out_failed",
+                darwin_id=h.darwin_id, metadata={"reason": str(exc)[:200]},
+            )
+            self._fleet_alert("close_out_failed", {
+                "darwin_id": h.darwin_id, "reason": str(exc)[:200],
+            })
 
     async def _settled_snapshot(
         self, did: str, h: dict[str, Any], *, polls: int = 240, every_s: float = 0.25,
@@ -6223,6 +6279,7 @@ class Supervisor:
                 # the per-cycle check is a cheap timestamp compare; the
                 # work only fires once per maintenance interval.
                 self._run_maintenance(handle)
+                await self._settle_inproc(handle)
                 if not runtime.state.alive:
                     break
                 try:
@@ -6242,6 +6299,8 @@ class Supervisor:
             # (owner: persisted by kill(); shutdown: not a death) sets killed.
             if not handle.killed:
                 self._mark_died(handle.darwin_id, runtime.state.death_reason)
+            if not self._closed:  # a death, not a shutdown
+                await self._inproc_close_out(handle)
         except asyncio.CancelledError:
             # Best-effort: try to halt cleanly. The kill flag may already be
             # set; if not, set it so the genome anchors a final record on its
