@@ -272,3 +272,26 @@ async def test_reproduction_block_refused_on_killed_darwin(
     )
     with pytest.raises(SupervisorError):
         await supervisor.set_reproduction_block(status.darwin_id, blocked=True)
+
+
+async def test_kill_halts_an_in_process_darwin_within_a_tick_not_a_heartbeat():
+    """The drive loop slept the whole heartbeat before the genome saw the
+    kill flag; doc 09 wants a halt within 5s whatever the heartbeat."""
+    import asyncio
+    import time as _time
+
+    from darwin_platform import Supervisor
+
+    sup = Supervisor(heartbeat_seconds=60.0)
+    try:
+        did = (await sup.spawn(opening_usdc=50.0)).darwin_id
+        while (await sup.status(did)).tick < 1:
+            await asyncio.sleep(0.01)
+        t0 = _time.monotonic()
+        await sup.kill(did, reason="drill")
+        while (await sup.status(did)).alive and _time.monotonic() - t0 < 5.0:
+            await asyncio.sleep(0.01)
+        assert not (await sup.status(did)).alive
+        assert _time.monotonic() - t0 < 2.0
+    finally:
+        await sup.shutdown()

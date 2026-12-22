@@ -346,6 +346,9 @@ class _Handle:
     # write one (doc 05 death sequence). Idempotent guard.
     forensics_captured: bool = False
     task: asyncio.Task | None = None
+    # Set by kill() so the drive loop's heartbeat sleep ends at once and the
+    # genome halts within one tick, not one heartbeat (doc 09: <= 5s).
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
     # "<ExcType>: <msg>" once the drive loop crashed; cleared by resume().
     crashed: str | None = None
     # Paid orders (x402 storefront), when the storefront is on.
@@ -4063,6 +4066,7 @@ class Supervisor:
             annotate_span_with_runtime(s, h.runtime)
             h.killed = True
             h.stack.kill.flip(reason)
+            h.wake.set()
             # Cut egress at the proxy in parallel with the kill flag.
             await self._cut_egress(darwin_id, reason=reason)
             # Revoke the per-Darwin LiteLLM virtual key (doc 13) so the dead
@@ -6187,7 +6191,11 @@ class Supervisor:
                 self._run_maintenance(handle)
                 if not runtime.state.alive:
                     break
-                await asyncio.sleep(self._heartbeat)
+                try:
+                    await asyncio.wait_for(handle.wake.wait(), self._heartbeat)
+                except asyncio.TimeoutError:
+                    pass
+                handle.wake.clear()
             # The loop exited because the organism stopped being alive —
             # natural death (bankruptcy) or a kill the genome has now halted
             # on. Snapshot the soma for post-mortem forensics before the

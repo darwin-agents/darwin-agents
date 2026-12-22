@@ -161,3 +161,28 @@ def test_forensics_route_requires_token(vclock):
         )
         assert r.status_code == 200
         assert r.json()["schema"] == "darwin-platform.soma-forensic-k8s/1"
+
+
+@pytest.mark.asyncio
+async def test_kill_halts_the_pod_within_a_tick_not_a_heartbeat():
+    """The pod slept the whole heartbeat (5s by default) before noticing a
+    kill; doc 09 wants it halted within 5s. kill() now ends the sleep."""
+    import asyncio
+    import time as _time
+
+    platform, stack = make_platform(opening_usdc=80.0)
+    rt = boot(platform, sleep=lambda _: None)
+    state = OrchestratorState(darwin_id="pod-k", stack=stack, runtime=rt,
+                              clock=_time.time, heartbeat_seconds=60.0)
+    state.start()
+    try:
+        while rt.state.tick < 1:
+            await asyncio.sleep(0.01)
+        t0 = _time.monotonic()
+        state.kill("drill")
+        while rt.state.alive and _time.monotonic() - t0 < 5.0:
+            await asyncio.sleep(0.01)
+        assert not rt.state.alive
+        assert _time.monotonic() - t0 < 2.0
+    finally:
+        await state.stop()
