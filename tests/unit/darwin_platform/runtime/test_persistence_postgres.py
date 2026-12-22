@@ -384,3 +384,41 @@ async def test_supervisor_billing_policy_override_postgres():
         assert result["fee_usdc"] == pytest.approx(5.0)
     finally:
         await sup.shutdown()
+
+
+def test_replicas_booting_together_on_an_empty_db_all_start():
+    """Two HA replicas booting on a fresh database raced CREATE TABLE IF NOT
+    EXISTS; Postgres raised UniqueViolation (pg_type) and one crash-looped.
+    Schema creation + migrations now run one process at a time."""
+    import threading
+    import uuid
+
+    schema = f"boot_{uuid.uuid4().hex[:8]}"
+    admin = psycopg.connect(DSN, autocommit=True)
+    admin.execute(f"CREATE SCHEMA {schema}")
+    sep = "&" if "?" in DSN else "?"
+    dsn = f"{DSN}{sep}options=-csearch_path%3D{schema}"
+    errors: list[BaseException] = []
+    stores: list[PersistenceStore] = []
+    gate = threading.Barrier(6)
+
+    def boot() -> None:
+        gate.wait()
+        try:
+            stores.append(PersistenceStore(dsn, clock=lambda: 1_000.0))
+        except BaseException as exc:  # noqa: BLE001 - collected for the assert
+            errors.append(exc)
+
+    threads = [threading.Thread(target=boot) for _ in range(6)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        assert errors == []
+        assert len(stores) == 6
+    finally:
+        for s in stores:
+            s.close()
+        admin.execute(f"DROP SCHEMA {schema} CASCADE")
+        admin.close()
