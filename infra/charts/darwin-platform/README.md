@@ -124,14 +124,13 @@ helm install darwin infra/charts/darwin-platform \
   --set database.existingSecret=darwin-db-url
 ```
 
-The Deployment strategy switches to `RollingUpdate` automatically.
 The readiness probe changes to `/readyz`, which returns 503 on
 followers, so the Service routes API traffic only to the current
-leader. The `podDisruptionBudget` should be enabled alongside:
-
-```bash
-  --set podDisruptionBudget.enabled=true
-```
+leader. The strategy stays `Recreate`: only the leader is ever Ready, so
+a `RollingUpdate` would never finish. A deploy costs a few seconds of
+downtime while a new pod takes the lock. For the same reason a
+`podDisruptionBudget` with `minAvailable: 1` would block every node drain
+(only one pod is ever healthy); use `maxUnavailable: 1` if you want one.
 
 Switching to Postgres drops the PVC from the rendered manifests; the
 supervisor reads `DATABASE_URL` from env and connects directly. Make

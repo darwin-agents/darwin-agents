@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 
 import pytest
+import yaml
 
 CHART = "infra/charts/darwin-platform"
 # Conventional overrides the chart reads but deliberately leaves unset.
@@ -82,3 +83,44 @@ def test_helm_template_renders_expected_kinds(run_tool, extra, kinds):
     assert proc.returncode == 0, proc.stderr
     rendered = set(re.findall(r"^kind: (\w+)$", proc.stdout, flags=re.MULTILINE))
     assert kinds <= rendered, f"missing kinds: {kinds - rendered}"
+
+
+def _supervisor(run_tool, *sets: str) -> dict:
+    proc = run_tool("helm", "template", "darwin", CHART, *sets)
+    assert proc.returncode == 0, proc.stderr
+    docs = [d for d in yaml.safe_load_all(proc.stdout) if d]
+    return next(d for d in docs if d["kind"] == "Deployment")
+
+
+def test_auth_tokens_do_not_shadow_the_service_account_mount(run_tool):
+    """Tokens were mounted read-only at /run/secrets; /var/run links there,
+    so the kubelet couldn't create the service-account token mount and the
+    supervisor pod never started (found on a real kind cluster)."""
+    dep = _supervisor(run_tool, "--set", "auth.enabled=true",
+                      "--set-json", 'auth.tokens=[{"token":"t","scopes":["owner"]}]')
+    c = dep["spec"]["template"]["spec"]["containers"][0]
+    mounts = [m["mountPath"].rstrip("/") for m in c["volumeMounts"]]
+    sa = "/run/secrets/kubernetes.io/serviceaccount"
+    assert not [m for m in mounts if sa.startswith(m) or ("/var" + sa).startswith(m)]
+    tokens = next(a.split("=", 1)[1] for a in c["args"] if a.startswith("--auth-tokens="))
+    assert any(tokens.startswith(m + "/") for m in mounts)
+
+
+def test_sanctions_values_reach_the_supervisor(run_tool):
+    """``providers.sanctions.provider`` and ``.denylist`` were documented but
+    never rendered: screening silently stayed on the no-op local provider."""
+    dep = _supervisor(run_tool, "--set", "providers.sanctions.provider=chainalysis",
+                      "--set", 'providers.sanctions.denylist={"denylist": []}')
+    c = dep["spec"]["template"]["spec"]["containers"][0]
+    assert "--sanctions-provider=chainalysis" in c["args"]
+    path = next(a.split("=", 1)[1] for a in c["args"]
+                if a.startswith("--sanctions-denylist="))
+    assert any(path.startswith(m["mountPath"] + "/") for m in c["volumeMounts"])
+
+
+def test_ha_deploys_recreate(run_tool):
+    """Under leader election only the leader is Ready, so a RollingUpdate's
+    new pods never became Ready and every deploy hung (seen on kind)."""
+    dep = _supervisor(run_tool, "--set", "leaderElection.enabled=true",
+                      "--set", "database.url=postgresql://x@y/z")
+    assert dep["spec"]["strategy"] == {"type": "Recreate"}

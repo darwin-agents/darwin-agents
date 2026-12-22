@@ -139,7 +139,7 @@ ingress:
 #                                      SealedSecrets, etc.). Preferred
 #                                      for production.
 #
-# The mounted secret is one JSON file at /run/secrets/tokens.json
+# The mounted secret is one JSON file at /etc/darwin/auth/tokens.json
 # matching the shape in docker/tokens.example.json.
 auth:
   enabled: false
@@ -178,9 +178,8 @@ providers:
   sanctions:
     provider: "local"
     apiKey: ""  # for chainalysis | trm — rendered into the Secret
-    # When set, the chart mounts /run/secrets/denylist.json + passes
-    # --sanctions-denylist to the supervisor. Provide either the inline
-    # JSON OR an existingSecret name.
+    # When set (inline JSON), the chart mounts it at
+    # /etc/darwin/sanctions/denylist.json + passes --sanctions-denylist.
     denylist: ""  # raw JSON string; see docs for the shape
     existingSecret: ""
 
