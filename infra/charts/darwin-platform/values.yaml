@@ -18,8 +18,9 @@ image:
 # -- Replicas ---------------------------------------------------------------
 # Supervisor is single-writer per process. With Postgres + leader
 # election (see `leaderElection.enabled` below), replicas > 1 is safe:
-# exactly one pod holds the lock and drives Darwins; the rest are warm
-# spares that take over within seconds of the leader dropping. With
+# exactly one pod holds the lock and drives Darwins; the rest are spares.
+# A spare that wins the lock restarts itself (the kubelet brings it back)
+# and boots as leader with fresh state, so takeover is seconds. With
 # SQLite (or NoLeaderElection), keep at 1 — multiple processes writing
 # to the same SQLite file is undefined and would corrupt the audit
 # chain.

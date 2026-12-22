@@ -474,6 +474,11 @@ class Supervisor:
         # (a hijacked session can't redirect a Darwin's funds on the spot).
         require_payout_address: bool = False,
         payout_cooldown_seconds: float | None = None,
+        # Called when this follower wins the lock mid-life, instead of an
+        # in-place takeover: its stores were loaded at boot and went stale
+        # while the old leader wrote, so ``serve`` restarts the process to
+        # boot fresh as leader.
+        on_promotion: Callable[[], None] | None = None,
         # x402 storefront: every Darwin sells a paid report at this price,
         # paid through this facilitator. Either None = no storefront.
         store_price_usdc: float | None = None,
@@ -838,6 +843,7 @@ class Supervisor:
         self._gas_tank_checked_at: float | None = None
         self._gas_tank_alerted = False
         self._require_payout_address = bool(require_payout_address)
+        self._on_promotion = on_promotion
         self._payout_cooldown_s = (
             self.PAYOUT_COOLDOWN_SECONDS if payout_cooldown_seconds is None
             else max(0.0, float(payout_cooldown_seconds))
@@ -1053,32 +1059,10 @@ class Supervisor:
         self._leader_started = True
         await self._leader.start()
         self._observed_leader_state = self._leader.is_leader
-        # Resume any alive Darwins persisted from a previous incarnation
-        # of this supervisor (doc 08 HA). Best-effort: a Darwin that
-        # cannot be reconstructed (e.g. missing manifest) is skipped, not
-        # crashed-on. Runs only when we hold leadership AND have a
-        # lifecycle store wired.
-        if self._leader.is_leader and self._lifecycle is not None:
-            try:
-                await self._resume_from_persistence()
-            except Exception:
-                # A bad row must not block the startup path; the audit
-                # log captures the failure for ops review.
-                pass
-        # K8s mode: re-adopt per-Darwin namespaces still running from a
-        # previous incarnation. Without this _k8s_handles starts empty after
-        # a restart, so every prior Darwin 404s while its orchestrator pod
-        # keeps running (and spending). Best-effort, leader-only.
-        if self._leader.is_leader and self._k8s_driver is not None:
-            try:
-                await self._reconcile_k8s()
-            except Exception:
-                pass
-        # Background reconciler: when leadership flips, cancel any
-        # running drive tasks (we lost the lock and shouldn't keep
-        # writing). On gain, we don't auto-resume previously-spawned
-        # Darwins — the operator re-spawns via the API once readiness
-        # routes traffic back to this pod.
+        if self._leader.is_leader:
+            await self._take_over_fleet()
+        # Background reconciler: on losing the lock stop driving the fleet;
+        # on gaining it take the fleet over (a follower promoted by failover).
         loop = asyncio.get_event_loop()
         self._leader_watch_task = loop.create_task(self._watch_leadership())
         # K8s fleet maintenance loop (docs 13/29/05): LLM-spend reconciliation,
@@ -1092,6 +1076,24 @@ class Supervisor:
             self._k8s_maintenance_task = loop.create_task(
                 self._k8s_maintenance_loop()
             )
+
+    async def _take_over_fleet(self) -> None:
+        """Become the fleet's supervisor (doc 08 HA): resume the persisted
+        alive Darwins (in-process) and re-adopt the per-Darwin namespaces
+        still running (k8s; otherwise they 404 while their pods keep running
+        and spending, unsettled). Runs at boot as leader and on every later
+        leadership gain. Best-effort: a Darwin that cannot be reconstructed
+        is skipped and audited, never blocks the takeover."""
+        if self._lifecycle is not None:
+            try:
+                await self._resume_from_persistence()
+            except Exception:
+                pass
+        if self._k8s_driver is not None:
+            try:
+                await self._reconcile_k8s()
+            except Exception:
+                pass
 
     async def _watch_leadership(self) -> None:
         # Tick frequency: the election impl already does its own
@@ -1108,13 +1110,20 @@ class Supervisor:
             if current == self._observed_leader_state:
                 continue
             self._observed_leader_state = current
-            if not current:
-                # Lost leadership: cancel every running drive task so we
-                # stop writing to the persistent store. The new leader
-                # picks up after the operator re-spawns.
-                for h in list(self._darwins.values()):
-                    if h.task is not None and not h.task.done():
-                        h.task.cancel()
+            if current:
+                if self._on_promotion is not None:
+                    self._on_promotion()
+                    return
+                await self._take_over_fleet()
+                continue
+            # Lost leadership: stop driving (the new leader resumes these
+            # from the persistent store) and forget the handles, so if we
+            # win the lock back the takeover resumes them afresh.
+            for did, h in list(self._darwins.items()):
+                if h.task is not None and not h.task.done():
+                    h.task.cancel()
+                if self._lifecycle is not None:
+                    self._darwins.pop(did, None)
 
     async def _k8s_maintenance_loop(self) -> None:
         """Drive fleet maintenance for K8s-hosted Darwins on the maintenance

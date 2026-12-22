@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -1851,6 +1852,16 @@ def _load_auth_tokens(store: Any, rows: list[dict]) -> None:
         )
 
 
+def _restart_on_promotion() -> None:
+    """A follower that wins the lock mid-life (failover, rolling deploy) holds
+    stores it loaded at boot, stale since the old leader kept writing. Exit
+    gracefully (releasing the lock) so the orchestrator restarts us; the
+    fresh process boots as leader and takes the fleet over."""
+    print("promoted to leader: restarting to take over with fresh state",
+          file=sys.stderr)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def _serve(args: argparse.Namespace) -> int:
     """Run the FastAPI app via uvicorn. Optional persistence + auth wiring."""
     try:
@@ -1972,6 +1983,7 @@ def _serve(args: argparse.Namespace) -> int:
         leader_election=leader_election,
         require_payout_address=_is_production(args),
         payout_cooldown_seconds=_payout_cooldown_hours(args) * 3600.0,
+        on_promotion=_restart_on_promotion if leader_election is not None else None,
         sanctions_screener=sanctions,
         notification_sink=notification_sink,
         alert_sink=alert_sink,
