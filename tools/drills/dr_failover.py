@@ -10,12 +10,14 @@ long until the follower's ``/readyz`` reports leader.
 
 Setup (one-time)::
 
-    # Bring up Postgres + two supervisors against it. The simplest is
-    # docker-compose with two supervisor services, but any two
-    # processes pointing at the same DATABASE_URL work.
+    # Bring up Postgres + two supervisors against it. A promoted
+    # follower restarts itself to take over with fresh state (k8s
+    # restarts the pod), so locally run each one under a restart loop:
     export DATABASE_URL=postgres://darwin:dev@localhost:5432/darwin
-    uv run python -m darwin_platform serve --port 8001 --db "$DATABASE_URL" &
-    uv run python -m darwin_platform serve --port 8002 --db "$DATABASE_URL" &
+    for p in 8001 8002; do
+      (while :; do uv run python -m darwin_platform serve --port $p \
+          --db "$DATABASE_URL" --leader-election; sleep 1; done) &
+    done
 
 Run the drill::
 
@@ -24,11 +26,14 @@ Run the drill::
         --replica http://127.0.0.1:8001 \\
         --replica http://127.0.0.1:8002
 
-    # Automated (drill kills the leader via shell):
+    # Automated (drill kills the leader via shell; the command gets the
+    # elected leader's URL as $DRILL_LEADER_URL):
     uv run python -m tools.drills.dr_failover \\
         --replica http://127.0.0.1:8001 \\
         --replica http://127.0.0.1:8002 \\
-        --kill-cmd "docker compose stop sup1 sup2 --filter leader"
+        --kill-cmd 'fuser -k -KILL "${DRILL_LEADER_URL##*:}/tcp"'
+
+    (The loop brings the killed leader back as a follower, as k8s would.)
 
 Budget: doc 09 names a 30-second handover SLO for advisory-lock
 re-acquisition; the drill defaults to that.
@@ -37,6 +42,7 @@ re-acquisition; the drill defaults to that.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -56,6 +62,14 @@ def _is_leader(client: httpx.Client) -> bool | None:
         return None
     try:
         return bool(r.json().get("leader", False))
+    except Exception:
+        return None
+
+
+def _fleet(client: httpx.Client) -> set[str] | None:
+    try:
+        r = client.get("/darwins", timeout=5.0)
+        return set(r.json()["darwins"]) if r.status_code == 200 else None
     except Exception:
         return None
 
@@ -85,12 +99,15 @@ def run_drill(
               file=sys.stderr)
         return 1
     follower_urls = [u for u in replicas if u != leader_url]
-    print(f"[drill] leader: {leader_url}   followers: {follower_urls}")
+    fleet = _fleet(clients[leader_url]) or set()
+    print(f"[drill] leader: {leader_url}   followers: {follower_urls}   "
+          f"fleet: {len(fleet)} Darwin(s)")
 
     # Trigger the failover.
     if kill_cmd:
         print(f"[drill] running --kill-cmd: {kill_cmd}")
-        subprocess.run(kill_cmd, shell=True, check=False)  # noqa: S602
+        subprocess.run(kill_cmd, shell=True, check=False,  # noqa: S602
+                       env={**os.environ, "DRILL_LEADER_URL": leader_url})
     else:
         print(f"[drill] manually take down the leader at {leader_url} now")
         input("[drill] press Enter once the leader is down... ")
@@ -101,7 +118,9 @@ def run_drill(
     deadline = failover_t0 + max(budget_seconds * 2.0, budget_seconds + 30.0)
     while time.monotonic() < deadline:
         for url in follower_urls:
-            if _is_leader(clients[url]):
+            # Leadership alone isn't a takeover: the new leader must serve
+            # the whole fleet the old one supervised.
+            if _is_leader(clients[url]) and fleet <= (_fleet(clients[url]) or set()):
                 new_leader = url
                 break
         if new_leader is not None:
@@ -109,15 +128,15 @@ def run_drill(
         time.sleep(poll_seconds)
 
     if new_leader is None:
-        print(f"[drill] FAIL — no follower became leader within "
-              f"{deadline - failover_t0:.0f}s")
+        print(f"[drill] FAIL — no follower became leader serving the "
+              f"{len(fleet)}-Darwin fleet within {deadline - failover_t0:.0f}s")
         return 1
 
     elapsed = time.monotonic() - failover_t0
     ok = elapsed < budget_seconds
     verdict = "PASS" if ok else "FAIL"
-    print(f"[drill] dr_failover: {verdict} — {new_leader} took leadership in "
-          f"{elapsed:.2f}s (budget {budget_seconds:.0f}s)")
+    print(f"[drill] dr_failover: {verdict} — {new_leader} took over the "
+          f"{len(fleet)}-Darwin fleet in {elapsed:.2f}s (budget {budget_seconds:.0f}s)")
     return 0 if ok else 1
 
 
@@ -133,8 +152,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="Failover handover budget (doc 09: 30s).")
     p.add_argument("--poll-seconds", type=float, default=0.5)
     p.add_argument("--kill-cmd", default=None,
-                   help="Shell command to take the leader down. "
-                        "Without it the drill prompts the operator interactively.")
+                   help="Shell command to take the leader down; it gets the "
+                        "elected leader's URL as $DRILL_LEADER_URL. Without it "
+                        "the drill prompts the operator interactively.")
     args = p.parse_args(argv)
     return run_drill(
         args.replica,

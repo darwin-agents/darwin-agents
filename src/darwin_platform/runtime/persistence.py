@@ -422,6 +422,11 @@ class _Backend:
     def schema(self) -> str:
         return _SCHEMA.format(real=self.real_type, auto_id_pk=self.auto_id_pk)
 
+    @contextmanager
+    def init_lock(self) -> Iterator[None]:
+        """Held around schema creation + migrations (one process at a time)."""
+        yield
+
     # Subclasses implement:
     def execute(self, sql: str, params: tuple = ()) -> Any: ...
     def executemany(self, sql: str, params_seq: Iterable[tuple]) -> None: ...
@@ -539,6 +544,9 @@ def _retry_connect(
     raise last_exc
 
 
+_SCHEMA_LOCK = (0x44415257, 1)  # "DARW", schema
+
+
 class _PostgresBackend(_Backend):
     """psycopg-backed. Multi-replica future-proofs the supervisor; for
     now the same single-writer constraint applies (Postgres just lets us
@@ -633,6 +641,17 @@ class _PostgresBackend(_Backend):
         with self._conn.cursor() as cur:
             cur.executemany(self._adapt(sql), [tuple(p) for p in params_seq])
 
+    @contextmanager
+    def init_lock(self) -> Iterator[None]:
+        # Replicas booting together race CREATE TABLE IF NOT EXISTS (Postgres
+        # raises UniqueViolation on pg_type) and the migrations. The two-int
+        # key space can't collide with leader election's bigint key.
+        self.execute("SELECT pg_advisory_lock(?, ?)", _SCHEMA_LOCK)
+        try:
+            yield
+        finally:
+            self.execute("SELECT pg_advisory_unlock(?, ?)", _SCHEMA_LOCK)
+
     def executescript(self, script):
         # Postgres doesn't have an executescript shortcut. Split on
         # semicolon at statement boundaries — but FIRST strip ``--``
@@ -680,9 +699,10 @@ class PersistenceStore:
     def __init__(self, spec: str | Path, *, clock=time.time) -> None:
         self._spec = spec
         self._backend = _open_backend(spec)
-        with self._backend:
-            self._backend.executescript(self._backend.schema())
-        self._apply_migrations()
+        with self._backend.init_lock():
+            with self._backend:
+                self._backend.executescript(self._backend.schema())
+            self._apply_migrations()
         self._clock = clock
         self._audit = PersistentOperatorAuditLog(self._backend, clock=clock)
         self._tokens = PersistentTokenStore(self._backend)
@@ -1126,6 +1146,9 @@ class PersistentTokenStore:
             self._backend.execute(
                 "DELETE FROM tokens WHERE token = ?", (token,)
             )
+
+    def tokens(self) -> list[str]:
+        return list(self._cache)
 
     def _persist(self, ctx: AuthContext) -> None:
         with self._backend:
@@ -2311,6 +2334,16 @@ class PersistentLifecycleStore:
             self._backend.execute(
                 "UPDATE darwin_lifecycle SET alive = 0, killed = 1, "
                 "kill_reason = ? WHERE darwin_id = ?",
+                (reason, darwin_id),
+            )
+
+    def mark_died(self, darwin_id: str, *, reason: str) -> None:
+        """Natural death (bankruptcy, drift): never resumed on a restart.
+        Keeps a kill's reason when one was recorded first."""
+        with self._backend:
+            self._backend.execute(
+                "UPDATE darwin_lifecycle SET alive = 0, "
+                "kill_reason = COALESCE(kill_reason, ?) WHERE darwin_id = ?",
                 (reason, darwin_id),
             )
 

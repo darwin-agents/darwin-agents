@@ -229,7 +229,27 @@ class HvacTransitBackend:
             raise SigningServiceError(
                 f"Vault key {self._key!r} v{latest_key} has no public_key"
             )
-        return pem.encode() if isinstance(pem, str) else bytes(pem)
+        pem = pem.encode() if isinstance(pem, str) else bytes(pem)
+        if pem.lstrip().startswith(b"-----BEGIN"):
+            return pem
+        # Transit gives an ed25519 key as base64 of the raw 32 bytes, not
+        # PEM (PEM is only for its ECDSA/RSA keys): wrap it.
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PublicKey,
+        )
+
+        try:
+            key = Ed25519PublicKey.from_public_bytes(base64.b64decode(pem))
+        except Exception as exc:
+            raise SigningServiceError(
+                f"Vault key {self._key!r} v{latest_key} public_key is neither "
+                f"PEM nor a raw ed25519 key: {exc}"
+            ) from exc
+        return key.public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
 
     def public_key_pem(self) -> bytes:
         return self._pem

@@ -12,6 +12,8 @@
 #                         `await Clerk.session.getToken({template: "e2e"})`).
 #                         Rotate it before the template lifetime runs out.
 #   E2E_BUYER_KEY         hex key holding Sepolia USDC (the x402 buyer)
+#   CDP_API_KEY_ID / CDP_API_KEY_SECRET / CDP_WALLET_SECRET  (already set for
+#                         deploy-hetzner) — float the Darwin from the faucet
 # Variables:
 #   DARWIN_DOMAIN         staging API host
 #   E2E_PAYOUT_ADDRESS    checksummed Sepolia address that receives harvests
@@ -58,3 +60,7 @@ jobs:
         env:
           E2E_OWNER_TOKEN: ${{ secrets.E2E_OWNER_TOKEN }}
           E2E_BUYER_KEY: ${{ secrets.E2E_BUYER_KEY }}
+          # The script floats the fresh Darwin from the CDP faucet.
+          CDP_API_KEY_ID: ${{ secrets.CDP_API_KEY_ID }}
+          CDP_API_KEY_SECRET: ${{ secrets.CDP_API_KEY_SECRET }}
+          CDP_WALLET_SECRET: ${{ secrets.CDP_WALLET_SECRET }}

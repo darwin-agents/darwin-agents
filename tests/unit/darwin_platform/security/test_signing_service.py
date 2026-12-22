@@ -169,6 +169,31 @@ def test_hvac_transit_backend_returns_latest_pem_and_decodes_sig():
     assert client.sign_calls[0]["name"] == "darwin-platform"
 
 
+def test_hvac_transit_backend_wraps_a_raw_ed25519_key_as_pem():
+    """Real Vault returns an ed25519 Transit key as base64 of the raw 32
+    bytes, not PEM; the genome's trust root only reads PEM, so spawns
+    500'd. The backend wraps the raw key and the verifier accepts it."""
+    sk = Ed25519PrivateKey.generate()
+    raw = sk.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw,
+    )
+    sig = sk.sign(b"hi")
+    client = _StubTransitClient(
+        pem=base64.b64encode(raw), sig_b64=base64.b64encode(sig).decode(),
+    )
+    backend = HvacTransitBackend(client=client, key_name="darwin-platform")
+    assert backend.public_key_pem() == _pem_of(sk)
+    pub = load_platform_public_key(backend.public_key_pem())
+    verify(pub, b"hi", backend.sign(b"hi"))  # raises if not authentic
+
+
+def _pem_of(sk) -> bytes:
+    return sk.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+
+
 def test_hvac_transit_backend_relogs_in_once_on_expired_lease():
     class Forbidden(Exception):
         pass

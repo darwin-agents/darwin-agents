@@ -834,6 +834,22 @@ def _extract_cost(
                 return float(cost)
             except (TypeError, ValueError):
                 pass
+    # Through the LiteLLM proxy the response names the tier alias
+    # (``tier-reasoning``), which no price table knows; the proxy prices the
+    # real upstream model and returns it in a header, surfaced here.
+    hidden = (
+        response.get("_hidden_params") if isinstance(response, dict)
+        else getattr(response, "_hidden_params", None)
+    ) or {}
+    for cost in (
+        (hidden.get("additional_headers") or {}).get("llm_provider-x-litellm-response-cost"),
+        hidden.get("response_cost"),
+    ):
+        if cost is not None:
+            try:
+                return float(cost)
+            except (TypeError, ValueError):
+                pass
     try:
         return float(completion_cost(completion_response=response))
     except Exception:

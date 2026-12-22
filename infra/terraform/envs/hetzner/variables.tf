@@ -253,6 +253,12 @@ variable "pod_reproduction" {
   default     = false
 }
 
+variable "payout_cooldown_hours" {
+  type        = number
+  description = "Hours a new payout address must stand before a harvest or closing sweep pays it. Null = 24h; the supervisor refuses less on mainnet."
+  default     = null
+}
+
 variable "database_instances" {
   type        = number
   description = "CNPG Postgres instances (2+ gives a streaming replica for failover)."

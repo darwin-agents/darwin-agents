@@ -13,7 +13,7 @@ unless production drilling is the explicit exercise.
 | --- | --- | --- | --- |
 | Kill-switch | `tools.drills.kill_switch` | A running `darwin-platform serve` | Spawned Darwin halts within 5 s of `POST /darwins/{id}/kill`. Reuses the soak gate's `criterion_5_kill_latency`. |
 | kill -9 recovery | `tools.drills.kill9_recovery` | None — manages its own supervisor subprocess; use a persistent `--db` | SIGKILLs the supervisor mid-run and restarts it on the same DB; asserts the Darwin resumes from checkpoint (tick advances), **zero** pre-kill audit entries are lost, and the hash chain still verifies across the restart boundary (doc-20 DoD). |
-| DR failover | `tools.drills.dr_failover` | Two supervisor replicas sharing one Postgres | Killing the leader causes a follower to acquire the advisory lock and `/readyz` → 200 within 30 s. |
+| DR failover | `tools.drills.dr_failover` | Two supervisor replicas sharing one Postgres | Killing the leader causes a follower to acquire the advisory lock (`/readyz` → 200) **and serve every Darwin the old leader ran** within 30 s. |
 | Vault seal/unseal | `tools.drills.vault_seal` | Reachable Vault + admin token + unseal key(s) + `[hvac]` extra | `sys/seal` → confirms sealed → `sys/unseal` with key share(s) → confirms unsealed. Optional platform `/readyz` probe at each phase. |
 
 ## Quick usage
@@ -29,10 +29,13 @@ uv run python -m tools.drills.kill9_recovery --heartbeat-seconds 0.1
 #   uv run python -m tools.drills.kill9_recovery --heartbeat-seconds 5 \
 #       --warmup-seconds 60 -- --wallet-provider cdp --litellm-url http://localhost:4000
 
-# DR failover (against two supervisors sharing Postgres)
+# DR failover (two supervisors sharing Postgres, both with --leader-election,
+# each under a restart loop: a promoted follower restarts itself to take over
+# with fresh state; --kill-cmd gets the elected leader's URL as $DRILL_LEADER_URL)
 uv run python -m tools.drills.dr_failover \
     --replica http://127.0.0.1:8001 \
-    --replica http://127.0.0.1:8002
+    --replica http://127.0.0.1:8002 \
+    --kill-cmd 'fuser -k -KILL "${DRILL_LEADER_URL##*:}/tcp"'
 
 # Vault seal (against a dev Vault)
 vault server -dev -dev-root-token-id=devroot &

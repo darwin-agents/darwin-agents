@@ -319,6 +319,9 @@ class OrchestratorState:
         self._soma_merger = soma_merger
         self._task: asyncio.Task | None = None
         self._kill_requested = False
+        # kill() ends the heartbeat sleep so the genome halts within one
+        # tick, not one heartbeat (doc 09: <= 5s).
+        self._wake = asyncio.Event()
         self._reproduce_requested = False
         self._reproduce_amendment: tuple[bytes, str, str | None] | None = None
         self._closed = False
@@ -393,7 +396,11 @@ class OrchestratorState:
                 self._maybe_hot_reload_soma()
                 if not self.runtime.state.alive:
                     break
-                await asyncio.sleep(self._heartbeat)
+                try:
+                    await asyncio.wait_for(self._wake.wait(), self._heartbeat)
+                except asyncio.TimeoutError:
+                    pass
+                self._wake.clear()
             # The organism stopped being alive — capture the pod's death-time
             # code fingerprint for post-mortem forensics (doc 05) so it's ready
             # when the supervisor pulls GET /forensics before reaping the pod.
@@ -1020,6 +1027,7 @@ class OrchestratorState:
     def kill(self, reason: str) -> None:
         self._kill_requested = True
         self.stack.kill.flip(reason)
+        self._wake.set()
 
     def force_reproduce(
         self,

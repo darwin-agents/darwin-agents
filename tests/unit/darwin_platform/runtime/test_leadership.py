@@ -53,6 +53,76 @@ async def test_no_leader_election_explicit_construction():
         await sup.shutdown()
 
 
+class _SwitchableElection:
+    """Follower until the test promotes it (a failover)."""
+
+    def __init__(self) -> None:
+        self.leader = False
+
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+    @property
+    def is_leader(self) -> bool:
+        return self.leader
+
+
+async def test_follower_promoted_by_failover_takes_over_the_fleet(tmp_path):
+    """A failover used to hand the new leader the lock but not the fleet:
+    the alive Darwins only came back on a process restart, so every one
+    404'd (and in k8s, ran on unsupervised). Promotion now resumes them."""
+    db = str(tmp_path / "ha.db")
+    old = Supervisor(heartbeat_seconds=0.0, persistence_path=db)
+    did = (await old.spawn(opening_usdc=10.0, actor="owner")).darwin_id
+    await old.shutdown(kill_running=False)  # the old leader dies
+
+    election = _SwitchableElection()
+    new = Supervisor(heartbeat_seconds=0.0, persistence_path=db,
+                     leader_election=election)
+    try:
+        await new.ensure_leader_started()
+        assert did not in new.list_ids()  # a follower drives nothing
+        election.leader = True
+        deadline = time.monotonic() + 5.0
+        while did not in new.list_ids() and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        assert did in new.list_ids()
+        assert (await new.status(did)).alive
+
+        election.leader = False  # demoted again: stop driving the fleet
+        deadline = time.monotonic() + 5.0
+        while did in new.list_ids() and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        assert did not in new.list_ids()
+    finally:
+        await new.shutdown(kill_running=False)
+
+
+async def test_promotion_hook_replaces_in_place_takeover(tmp_path):
+    """``serve`` restarts a promoted follower instead (its stores are stale):
+    the hook fires once and nothing is resumed in the stale process."""
+    db = str(tmp_path / "ha.db")
+    old = Supervisor(heartbeat_seconds=0.0, persistence_path=db)
+    did = (await old.spawn(opening_usdc=10.0, actor="owner")).darwin_id
+    await old.shutdown(kill_running=False)
+
+    election, fired = _SwitchableElection(), []
+    new = Supervisor(heartbeat_seconds=0.0, persistence_path=db,
+                     leader_election=election, on_promotion=lambda: fired.append(1))
+    try:
+        await new.ensure_leader_started()
+        election.leader = True
+        deadline = time.monotonic() + 5.0
+        while not fired and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(0.6)
+        assert fired == [1]
+        assert did not in new.list_ids()
+    finally:
+        await new.shutdown(kill_running=False)
+
+
 # -- PostgresAdvisoryLockElection ----------------------------------------
 @pytest.mark.skipif(
     not PG_AVAILABLE,
