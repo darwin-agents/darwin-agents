@@ -34,7 +34,14 @@ subpackage so the dependency graph stays visible.
 
 from __future__ import annotations
 
-from .escalations import (
+import os
+
+# ``import litellm`` otherwise runs ``dotenv.load_dotenv()``, pulling the
+# working directory's .env into os.environ mid-run: config must come only
+# from the flags and env the operator set.
+os.environ.setdefault("LITELLM_MODE", "PRODUCTION")
+
+from .escalations import (  # noqa: E402
     EscalationRouter,
     LogNotificationSink,
     NotificationSink,
