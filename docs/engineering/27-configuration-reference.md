@@ -280,7 +280,7 @@ Optional platform services: drift detection, Merkle anchoring, omnibus wallet, K
 | `--moonpay-omnibus-address` | `MOONPAY_OMNIBUS_ADDRESS` | — | On-chain address where MoonPay-bought USDC lands (the platform omnibus deposit address). Env: MOONPAY_OMNIBUS_ADDRESS |
 | `--episodic-memory` | — | `deterministic` | One of: `deterministic`, `lancedb`. Per-Darwin episodic memory substrate (doc 03). 'deterministic' keeps the in-process EpisodicMemory the genome ships with (sim + cross-engine parity). 'lancedb' installs a LanceDbEpisodicMemory per Darwin under --lancedb-path with embeddings via the LiteLLM tier-embedding model. Default: deterministic. |
 | `--lancedb-path` | `DARWIN_LANCEDB_PATH` | — | Base directory for per-Darwin LanceDB tables (one subdir per darwin_id) when --episodic-memory lancedb. Env: DARWIN_LANCEDB_PATH |
-| `--lancedb-embedding-model` | — | — | LiteLLM model for episodic-memory embeddings (when --episodic-memory lancedb). Default: openai/text-embedding-3-small. |
+| `--lancedb-embedding-model` | — | — | LiteLLM model for episodic-memory embeddings (when --episodic-memory lancedb). Default: openai/tier-embedding through --litellm-url, else openai/text-embedding-3-small. |
 | `--maintenance-interval` | — | `86400.0` | Wall-clock gap between drive-loop maintenance runs (drift profile, Merkle anchor, omnibus reconciliation). Default 86400 (daily); set low for a soak. |
 
 ### `serve` — K8s driver (doc 08 production posture)

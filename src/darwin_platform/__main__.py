@@ -684,12 +684,12 @@ def _build_real_factories(args: argparse.Namespace) -> dict:
         "DARWIN_LANCEDB_PATH"
     )
     if episodic_choice == "lancedb" and lancedb_path:
-        embed_model = (
-            getattr(args, "lancedb_embedding_model", None)
-            or "openai/text-embedding-3-small"
-        )
         litellm_base = getattr(args, "litellm_url", None) or os.environ.get(
             "DARWIN_LITELLM_URL"
+        )
+        # The proxy only serves its tier aliases (litellm.config.yaml).
+        embed_model = getattr(args, "lancedb_embedding_model", None) or (
+            "openai/tier-embedding" if litellm_base else "openai/text-embedding-3-small"
         )
         litellm_key = (
             getattr(args, "litellm_master_key", None)
@@ -744,13 +744,9 @@ def _build_real_factories(args: argparse.Namespace) -> dict:
                     kwargs["api_key"] = api_key
                 resp = _litellm.embedding(**kwargs)
                 if wallet is not None:
-                    try:
-                        cost = float(
-                            _litellm.completion_cost(completion_response=resp)
-                            or 0.0
-                        )
-                    except Exception:
-                        cost = 0.0
+                    from .adapters.litellm_transport import _extract_cost
+
+                    cost = _extract_cost(resp, _litellm.completion_cost)
                     if cost > 0.0:
                         # No try/except: a refused debit must propagate so the
                         # embedding fails closed (budget enforcement).
@@ -2760,7 +2756,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--lancedb-embedding-model", default=None, metavar="MODEL",
         help="LiteLLM model for episodic-memory embeddings (when "
              "--episodic-memory lancedb). "
-             "Default: openai/text-embedding-3-small.",
+             "Default: openai/tier-embedding through --litellm-url, "
+             "else openai/text-embedding-3-small.",
     )
     phase2_group.add_argument(
         "--maintenance-interval", default=86400.0, type=float,
