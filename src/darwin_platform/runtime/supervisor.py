@@ -3328,7 +3328,10 @@ class Supervisor:
     async def _k8s_close_out(self, did: str) -> None:
         """On death: settle what's accrued, then sweep the rest to the
         owner's payout address when one is set (else it stays in the wallet,
-        harvestable). Once per Darwin; audited + paged on failure."""
+        harvestable). A payout address still in its cooldown is not swept to
+        yet — kill must not bypass the harvest rule — the maintenance pass
+        retries once it has stood. Once per Darwin; audited + paged on
+        failure."""
         h = self._k8s_handles.get(did)
         if h is None or h.get("closed_out") or self._pod_signer_factory is None:
             return
@@ -3338,6 +3341,9 @@ class Supervisor:
             row = self._lifecycle.get(did) if self._lifecycle is not None else None
             dest = row.payout_address if row is not None else None
             rest = round(float(snap.get("balance_usdc") or 0.0), 6)
+            if dest and rest > 0 and self._payout_wait(row) > 0:
+                h["closed_out"] = False  # sweep once the cooldown has passed
+                return
             if dest and rest > 0:
                 await self._pod_transfer(
                     did, to=dest, amount_usdc=rest, purpose="sweep",
