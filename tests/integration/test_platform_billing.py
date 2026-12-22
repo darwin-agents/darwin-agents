@@ -478,3 +478,38 @@ async def test_production_harvest_only_to_a_settled_payout_address(tmp_path) -> 
         assert out["destination"] == good
     finally:
         await sup.shutdown()
+
+
+async def test_payout_cooldown_is_configurable(tmp_path) -> None:
+    """Staging runs the production rules on testnet with no cooldown, so the
+    nightly e2e can harvest right after it sets the payout address."""
+    sup = Supervisor(
+        heartbeat_seconds=0.0, persistence_path=str(tmp_path / "p.db"),
+        require_payout_address=True, payout_cooldown_seconds=0.0,
+    )
+    good = "0x52908400098527886E0F7030069857D2E4169EE7"
+    try:
+        did = (await sup.spawn(opening_usdc=100.0, actor="owner")).darwin_id
+        await sup.set_payout_address(did, address=good, actor="owner")
+        out = await sup.harvest(did, amount_usdc=1.0, destination=good)
+        assert out["destination"] == good
+    finally:
+        await sup.shutdown()
+
+
+async def test_usable_from_reports_the_cooldown_actually_enforced(tmp_path) -> None:
+    """The dashboard shows ``usable_from`` to the owner; it must match the
+    harvest rule (no cooldown in dev) instead of always saying +24h."""
+    good = "0x52908400098527886E0F7030069857D2E4169EE7"
+    for required, wait in ((False, 0.0), (True, 3600.0)):
+        sup = Supervisor(
+            heartbeat_seconds=0.0, persistence_path=str(tmp_path / f"{required}.db"),
+            require_payout_address=required, payout_cooldown_seconds=3600.0,
+        )
+        try:
+            did = (await sup.spawn(opening_usdc=100.0, actor="owner")).darwin_id
+            t0 = time.time()
+            out = await sup.set_payout_address(did, address=good, actor="owner")
+            assert out["usable_from"] - t0 == pytest.approx(wait, abs=5.0)
+        finally:
+            await sup.shutdown()

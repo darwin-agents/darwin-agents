@@ -470,9 +470,10 @@ class Supervisor:
         pod_settle_min_usdc: float = 1.0,
         pod_sync_seconds: float = 5.0,
         # Production: harvests + sweeps may only go to the owner's payout
-        # address, and only once it has stood for ``PAYOUT_COOLDOWN_SECONDS``
+        # address, and only once it has stood for ``payout_cooldown_seconds``
         # (a hijacked session can't redirect a Darwin's funds on the spot).
         require_payout_address: bool = False,
+        payout_cooldown_seconds: float | None = None,
         # x402 storefront: every Darwin sells a paid report at this price,
         # paid through this facilitator. Either None = no storefront.
         store_price_usdc: float | None = None,
@@ -837,6 +838,10 @@ class Supervisor:
         self._gas_tank_checked_at: float | None = None
         self._gas_tank_alerted = False
         self._require_payout_address = bool(require_payout_address)
+        self._payout_cooldown_s = (
+            self.PAYOUT_COOLDOWN_SECONDS if payout_cooldown_seconds is None
+            else max(0.0, float(payout_cooldown_seconds))
+        )
         self._store_price_usdc = (
             float(store_price_usdc)
             if store_price_usdc and x402_facilitator is not None else None
@@ -3249,7 +3254,10 @@ class Supervisor:
         )
         return {
             "payout_address": address,
-            "usable_from": now + self.PAYOUT_COOLDOWN_SECONDS,
+            # Same rule _payout_wait enforces: no cooldown unless required.
+            "usable_from": now + (
+                self._payout_cooldown_s if self._require_payout_address else 0.0
+            ),
         }
 
     def _check_payout_destination(self, darwin_id: str, destination: str) -> None:
@@ -3260,11 +3268,18 @@ class Supervisor:
             raise SupervisorError("set a payout address before harvesting")
         if destination != row.payout_address:
             raise SupervisorError("harvests may only go to the Darwin's payout address")
-        wait = (row.payout_address_set_at or 0.0) + self.PAYOUT_COOLDOWN_SECONDS - self._clock()
+        wait = self._payout_wait(row)
         if wait > 0:
             raise SupervisorError(
                 f"the payout address was set recently; usable in {wait / 3600:.1f}h"
             )
+
+    def _payout_wait(self, row: Any) -> float:
+        """Seconds until ``row``'s payout address may receive funds (<= 0:
+        usable now). Only production enforces the cooldown."""
+        if not self._require_payout_address:
+            return 0.0
+        return (row.payout_address_set_at or 0.0) + self._payout_cooldown_s - self._clock()
 
     async def _harvest_k8s(
         self, did: str, *, amount_usdc: float, destination: str, actor: str,

@@ -744,6 +744,13 @@ def test_production_boot_lists_every_missing_requirement(capsys):
         "--push-provider", "webpush", "--rpc-url", "https://mainnet.base.org",
     ])
     _assert_production_ready(ready)  # does not exit
+    # A shortened payout cooldown is a testnet-staging knob only.
+    ready.payout_cooldown_hours = 0.0
+    with pytest.raises(SystemExit):
+        _assert_production_ready(ready)
+    assert "payout-cooldown-hours" in capsys.readouterr().err
+    ready.network, ready.rpc_url = "testnet", "https://sepolia.base.org"
+    _assert_production_ready(ready)  # staging may harvest right away
     with pytest.raises(RuntimeError, match="without auth"):
         build_app(require_auth=True)
 

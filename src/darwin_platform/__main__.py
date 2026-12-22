@@ -1781,7 +1781,19 @@ def _production_problems(args: argparse.Namespace) -> list[str]:
         problems.append("--enable-omnibus is not a v1 money rail")
     if getattr(args, "push_provider", "none") != "webpush":
         problems.append("--push-provider webpush required (owners must hear about escalations)")
+    if _is_mainnet(args) and _payout_cooldown_hours(args) < 24:
+        problems.append(
+            "--payout-cooldown-hours below 24 lets a hijacked session redirect "
+            "funds the same day (testnet staging only)"
+        )
     return problems
+
+
+def _payout_cooldown_hours(args: argparse.Namespace) -> float:
+    val = getattr(args, "payout_cooldown_hours", None)
+    if val is None:
+        val = os.environ.get("DARWIN_PAYOUT_COOLDOWN_HOURS") or 24.0
+    return float(val)
 
 
 def _is_checksum_address(addr: str) -> bool:
@@ -1959,6 +1971,7 @@ def _serve(args: argparse.Namespace) -> int:
         persistence_path=args.db if args.db else None,
         leader_election=leader_election,
         require_payout_address=_is_production(args),
+        payout_cooldown_seconds=_payout_cooldown_hours(args) * 3600.0,
         sanctions_screener=sanctions,
         notification_sink=notification_sink,
         alert_sink=alert_sink,
@@ -2201,6 +2214,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Platform USDC address that accrued metering + harvest fees "
              "settle to (one transfer per maintenance pass). Env: "
              "DARWIN_PLATFORM_FEE_ADDRESS",
+    )
+    wallet_group.add_argument(
+        "--payout-cooldown-hours", default=None, type=float, metavar="H",
+        help="How long a newly set payout address must stand before a "
+             "harvest or the closing sweep may pay it (production only; "
+             "default 24, mainnet refuses less). Env: "
+             "DARWIN_PAYOUT_COOLDOWN_HOURS",
     )
     wallet_group.add_argument(
         "--wallet-state-dir", default=None, metavar="DIR",
