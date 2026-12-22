@@ -1820,6 +1820,25 @@ def _assert_production_ready(args: argparse.Namespace) -> None:
         sys.exit(2)
 
 
+def _load_auth_tokens(store: Any, rows: list[dict]) -> None:
+    """``--auth-tokens`` is the whole token list. A token dropped from the
+    file stops working (its persisted copy kept it alive), and a kept token
+    keeps the Darwins it spawned (re-issuing it wiped those grants)."""
+    keep = {row["token"] for row in rows}
+    for token in getattr(store, "tokens", list)():
+        if token not in keep:
+            store.revoke(token)
+    for row in rows:
+        prev = store.lookup(row["token"])
+        store.issue(
+            row["token"],
+            scopes=set(row.get("scopes", [])),
+            owned_darwins=set(row.get("owned_darwins", []) or [])
+            | (prev.owned_darwins if prev else set()),
+            subject=row.get("subject"),
+        )
+
+
 def _serve(args: argparse.Namespace) -> int:
     """Run the FastAPI app via uvicorn. Optional persistence + auth wiring."""
     try:
@@ -1958,13 +1977,7 @@ def _serve(args: argparse.Namespace) -> int:
             print(f"failed to read {path}: {exc}", file=sys.stderr)
             return 2
         store = sup.persistent_token_store or InMemoryTokenStore()
-        for row in tokens:
-            store.issue(
-                row["token"],
-                scopes=set(row.get("scopes", [])),
-                owned_darwins=set(row.get("owned_darwins", []) or []),
-                subject=row.get("subject"),
-            )
+        _load_auth_tokens(store, tokens)
         token_store = store
 
     # Clerk auth — an alternative to --auth-tokens. When a Clerk issuer or

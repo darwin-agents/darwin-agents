@@ -746,3 +746,26 @@ def test_production_boot_lists_every_missing_requirement(capsys):
     _assert_production_ready(ready)  # does not exit
     with pytest.raises(RuntimeError, match="without auth"):
         build_app(require_auth=True)
+
+
+def test_auth_tokens_file_is_authoritative_across_restarts(tmp_path):
+    """Restarting with --auth-tokens wiped the owner's spawn grants (403 on
+    their own Darwins) and kept tokens removed from the file alive through
+    their persisted copy (a leaked token survived its removal)."""
+    from darwin_platform.__main__ import _load_auth_tokens
+    from darwin_platform.runtime.persistence import PersistenceStore
+
+    db = tmp_path / "p.db"
+    rows = [{"token": "owner-t", "scopes": ["owner"]},
+            {"token": "leaked-t", "scopes": ["owner"]}]
+    first = PersistenceStore(db)
+    _load_auth_tokens(first.token_store, rows)
+    first.token_store.grant("owner-t", "darwin-1")
+    first.close()
+
+    second = PersistenceStore(db)  # restart, leaked-t dropped from the file
+    _load_auth_tokens(second.token_store, rows[:1])
+    assert second.token_store.lookup("owner-t").owned_darwins == {"darwin-1"}
+    assert second.token_store.lookup("leaked-t") is None
+    second.close()
+    assert PersistenceStore(db).token_store.lookup("leaked-t") is None

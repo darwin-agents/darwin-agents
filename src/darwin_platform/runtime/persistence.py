@@ -1147,6 +1147,9 @@ class PersistentTokenStore:
                 "DELETE FROM tokens WHERE token = ?", (token,)
             )
 
+    def tokens(self) -> list[str]:
+        return list(self._cache)
+
     def _persist(self, ctx: AuthContext) -> None:
         with self._backend:
             self._backend.execute(
