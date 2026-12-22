@@ -2337,6 +2337,16 @@ class PersistentLifecycleStore:
                 (reason, darwin_id),
             )
 
+    def mark_died(self, darwin_id: str, *, reason: str) -> None:
+        """Natural death (bankruptcy, drift): never resumed on a restart.
+        Keeps a kill's reason when one was recorded first."""
+        with self._backend:
+            self._backend.execute(
+                "UPDATE darwin_lifecycle SET alive = 0, "
+                "kill_reason = COALESCE(kill_reason, ?) WHERE darwin_id = ?",
+                (reason, darwin_id),
+            )
+
     def snapshot_balance(
         self, darwin_id: str, *, balance_usdc: float,
     ) -> None:

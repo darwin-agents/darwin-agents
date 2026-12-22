@@ -295,3 +295,40 @@ async def test_kill_halts_an_in_process_darwin_within_a_tick_not_a_heartbeat():
         assert _time.monotonic() - t0 < 2.0
     finally:
         await sup.shutdown()
+
+
+async def test_dead_darwins_stay_dead_and_readable_across_a_restart(tmp_path):
+    """A bankrupt Darwin's row stayed alive, so a restart resurrected it
+    (ticking and spending again); and any Darwin dead before the restart
+    404'd for its owner. Natural death is persisted; status reads the row."""
+    import asyncio
+
+    from darwin_platform import Supervisor
+
+    db = str(tmp_path / "p.db")
+    first = Supervisor(heartbeat_seconds=0.01, persistence_path=db)
+    bankrupt = (await first.spawn(opening_usdc=10.0)).darwin_id
+    killed = (await first.spawn(opening_usdc=10.0)).darwin_id
+    await asyncio.sleep(0.1)
+    state = first._darwins[bankrupt].runtime.state  # noqa: SLF001
+    state.death_reason, state.alive = "bankruptcy: test", False  # genome verdict
+    await first.kill(killed, reason="owner said so")
+    for _ in range(200):
+        if not (await first.status(bankrupt)).alive:
+            break
+        await asyncio.sleep(0.01)
+    await first.shutdown(kill_running=False)
+
+    second = Supervisor(heartbeat_seconds=0.01, persistence_path=db)
+    try:
+        await second.ensure_leader_started()
+        await asyncio.sleep(0.1)
+        died = await second.status(bankrupt)
+        assert (died.alive, died.killed, died.death_reason) == (
+            False, False, "bankruptcy: test")
+        gone = await second.status(killed)
+        assert (gone.alive, gone.killed, gone.death_reason) == (
+            False, True, "killed: owner said so")
+        assert second.known_darwin(killed)
+    finally:
+        await second.shutdown(kill_running=False)

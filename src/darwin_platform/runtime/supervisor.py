@@ -1927,7 +1927,36 @@ class Supervisor:
     async def status(self, darwin_id: str) -> DarwinStatus:
         if self._is_k8s(darwin_id):
             return await self._k8s_status(darwin_id)
+        if darwin_id not in self._darwins:
+            row = self._lifecycle.get(darwin_id) if self._lifecycle is not None else None
+            if row is not None and not row.alive:
+                return self._dead_status(row)
         return self._status(self._get(darwin_id))
+
+    def _mark_died(self, darwin_id: str, reason: str | None) -> None:
+        if self._lifecycle is not None:
+            try:
+                self._lifecycle.mark_died(darwin_id, reason=reason or "death")
+            except Exception:
+                pass
+
+    @staticmethod
+    def _dead_status(row: Any) -> DarwinStatus:
+        """A Darwin that died before this process started: not resumed, but
+        its owner keeps the death record (it used to 404 after a restart)."""
+        reason = row.kill_reason
+        if row.killed and not str(reason or "").startswith("killed:"):
+            reason = f"killed: {reason}"
+        return DarwinStatus(
+            darwin_id=row.darwin_id, generation=0, parent_id=row.parent_id,
+            l0_version="", birth_ts=row.spawned_at, spawned_at=row.spawned_at,
+            alive=False, paused=False, killed=bool(row.killed),
+            quarantined=bool(row.quarantined),
+            quarantine_reason=row.quarantine_reason, death_reason=reason,
+            balance_usdc=float(row.last_balance or 0.0), tick=0,
+            days_elapsed=0.0, open_escalations=0,
+            payout_address=row.payout_address,
+        )
 
     async def _k8s_status(self, darwin_id: str) -> DarwinStatus:
         """Build a DarwinStatus from the K8s driver's snapshot + the
@@ -5232,6 +5261,10 @@ class Supervisor:
             darwin_id in self._darwins
             or darwin_id in self._k8s_handles
             or self._lineage_registry.has(darwin_id)
+            or (
+                self._lifecycle is not None
+                and self._lifecycle.get(darwin_id) is not None
+            )
         )
 
     def known_darwin(self, darwin_id: str) -> bool:
@@ -5666,6 +5699,7 @@ class Supervisor:
                     reason=getattr(snap, "death_reason", None) or "death",
                     actor="platform.maintenance",
                 )
+                self._mark_died(did, getattr(snap, "death_reason", None))
                 await self._k8s_close_out(did)
         # LLM per-key spend (doc 13).
         self._reconcile_llm_from_snapshots(snaps)
@@ -6203,6 +6237,11 @@ class Supervisor:
             self._capture_death_forensics(
                 handle, reason=runtime.state.death_reason or "death",
             )
+            # Without this a bankrupt Darwin's row stayed alive and the next
+            # restart resurrected it, ticking and spending again. A kill
+            # (owner: persisted by kill(); shutdown: not a death) sets killed.
+            if not handle.killed:
+                self._mark_died(handle.darwin_id, runtime.state.death_reason)
         except asyncio.CancelledError:
             # Best-effort: try to halt cleanly. The kill flag may already be
             # set; if not, set it so the genome anchors a final record on its
