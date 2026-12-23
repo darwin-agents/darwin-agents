@@ -239,6 +239,18 @@ jobs:
         working-directory: ${{ env.ENV_DIR }}
         run: terraform init -input=false
 
+      - name: Admit this runner through the cluster firewall
+        # SSH + the kube API accept only ALLOWED_ADMIN_CIDRS, and a hosted
+        # runner's IP changes every run. Add it for this job, in the live
+        # firewall and in TF_VAR_allowed_admin_cidrs (so Terraform sees no
+        # drift); the last step takes it out again.
+        working-directory: ${{ env.ENV_DIR }}
+        run: |
+          ip="$(curl -fsS https://api.ipify.org)"
+          cidrs="$(jq -c --arg c "${ip}/32" '. + [$c] | unique' <<<"$TF_VAR_allowed_admin_cidrs")"
+          echo "TF_VAR_allowed_admin_cidrs=${cidrs}" >> "$GITHUB_ENV"
+          ./admin-firewall.sh "$cidrs"
+
       - name: Restore kubeconfig
         # The cluster module fetches the kubeconfig only when the control
         # plane is created; a fresh runner has none, and the providers need
@@ -279,3 +291,10 @@ jobs:
         if: ${{ github.event_name == 'release' || github.event.inputs.auto_approve == 'true' }}
         run: |
           echo "::notice::Deployed $TF_VAR_platform_image to $TARGET. If this was the first apply, complete the manual steps in infra/terraform/envs/hetzner/README.md (DNS A record, Vault init/unseal + transit key)."
+
+      - name: Remove this runner from the cluster firewall
+        if: always()
+        working-directory: ${{ env.ENV_DIR }}
+        env:
+          ADMIN_CIDRS: ${{ vars.ALLOWED_ADMIN_CIDRS }}
+        run: ./admin-firewall.sh "$ADMIN_CIDRS"
