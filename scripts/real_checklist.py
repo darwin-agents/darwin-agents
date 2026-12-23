@@ -46,7 +46,10 @@ class Client:
     token: str
     timeout: float = 10.0
 
-    def _req(self, method: str, path: str, body: dict | None = None) -> Any:
+    def _req(
+        self, method: str, path: str, body: dict | None = None,
+        timeout: float | None = None,
+    ) -> Any:
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode() if body is not None else None
         headers = {
@@ -57,15 +60,17 @@ class Client:
         }
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
                 payload = r.read()
                 return json.loads(payload) if payload else None
         except urllib.error.HTTPError as e:
             body_txt = e.read().decode("utf-8", "replace")
             raise RuntimeError(f"HTTP {e.code} {method} {path}: {body_txt}") from None
 
-    def post(self, path: str, body: dict | None = None) -> Any:
-        return self._req("POST", path, body)
+    def post(
+        self, path: str, body: dict | None = None, timeout: float | None = None,
+    ) -> Any:
+        return self._req("POST", path, body, timeout)
 
     def get(self, path: str) -> Any:
         return self._req("GET", path)
@@ -266,9 +271,11 @@ def main() -> int:
             return 2
     else:
         print(f"spawning a checklist Darwin with opening_usdc={args.opening_usdc}")
+        # A k8s spawn waits for its pod: seconds, minutes on a cold node.
         spawn = c.post(
             "/darwins",
             {"opening_usdc": args.opening_usdc, "escalation_auto": "approve"},
+            timeout=300,
         )
         did = spawn["darwin_id"]
         spawned_here = True

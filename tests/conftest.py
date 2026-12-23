@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
+
+# Before anything imports litellm, whose import load_dotenv()s the repo .env
+# into os.environ and makes env-reading tests depend on collection order.
+os.environ.setdefault("LITELLM_MODE", "PRODUCTION")
 
 from darwin_fakes import make_platform
 from darwin_fakes.fake_platform import SigningService, mint_genesis

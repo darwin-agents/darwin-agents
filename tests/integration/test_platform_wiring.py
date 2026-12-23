@@ -237,14 +237,21 @@ def test_episodic_embed_meters_wallet(tmp_path, monkeypatch):
     pytest.importorskip("lancedb")
     import litellm
 
-    # Stub the proxy round-trip: a fixed vector + a known provider cost.
-    monkeypatch.setattr(
-        litellm, "embedding",
-        lambda **kw: {"data": [{"embedding": [0.1, 0.2, 0.3]}]},
-    )
-    monkeypatch.setattr(
-        litellm, "completion_cost", lambda completion_response=None: 0.001,
-    )
+    # Stub the proxy round-trip as it really answers: the tier alias, which
+    # no price table knows, and the proxy's own priced cost in a header.
+    seen: list[str] = []
+
+    def _embedding(**kw):
+        seen.append(kw["model"])
+        return {"data": [{"embedding": [0.1, 0.2, 0.3]}], "_hidden_params": {
+            "additional_headers": {"llm_provider-x-litellm-response-cost": "0.001"},
+        }}
+
+    def _unmapped(completion_response=None):
+        raise RuntimeError("This model isn't mapped yet. model=tier-embedding")
+
+    monkeypatch.setattr(litellm, "embedding", _embedding)
+    monkeypatch.setattr(litellm, "completion_cost", _unmapped)
 
     debits: list[tuple[float, str]] = []
 
@@ -264,6 +271,7 @@ def test_episodic_embed_meters_wallet(tmp_path, monkeypatch):
     )
     mem.record(tick=1, signature="sig", neuron="n", outcome="ok")
 
+    assert seen == ["openai/tier-embedding"]  # the only name the proxy serves
     assert len(debits) == 1
     amount, memo = debits[0]
     assert memo == "llm:embedding"

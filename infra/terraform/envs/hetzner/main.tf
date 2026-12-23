@@ -47,6 +47,7 @@ locals {
     var.cdp_per_tx_usdc == null ? [] : ["--cdp-per-tx-usdc=${var.cdp_per_tx_usdc}"],
     var.cdp_per_day_usdc == null ? [] : ["--cdp-per-day-usdc=${var.cdp_per_day_usdc}"],
     var.pod_reproduction ? ["--pod-reproduction"] : [],
+    var.payout_cooldown_hours == null ? [] : ["--payout-cooldown-hours=${var.payout_cooldown_hours}"],
   )
 }
 

@@ -18,8 +18,9 @@ image:
 # -- Replicas ---------------------------------------------------------------
 # Supervisor is single-writer per process. With Postgres + leader
 # election (see `leaderElection.enabled` below), replicas > 1 is safe:
-# exactly one pod holds the lock and drives Darwins; the rest are warm
-# spares that take over within seconds of the leader dropping. With
+# exactly one pod holds the lock and drives Darwins; the rest are spares.
+# A spare that wins the lock restarts itself (the kubelet brings it back)
+# and boots as leader with fresh state, so takeover is seconds. With
 # SQLite (or NoLeaderElection), keep at 1 — multiple processes writing
 # to the same SQLite file is undefined and would corrupt the audit
 # chain.
@@ -138,7 +139,7 @@ ingress:
 #                                      SealedSecrets, etc.). Preferred
 #                                      for production.
 #
-# The mounted secret is one JSON file at /run/secrets/tokens.json
+# The mounted secret is one JSON file at /etc/darwin/auth/tokens.json
 # matching the shape in docker/tokens.example.json.
 auth:
   enabled: false
@@ -177,9 +178,8 @@ providers:
   sanctions:
     provider: "local"
     apiKey: ""  # for chainalysis | trm — rendered into the Secret
-    # When set, the chart mounts /run/secrets/denylist.json + passes
-    # --sanctions-denylist to the supervisor. Provide either the inline
-    # JSON OR an existingSecret name.
+    # When set (inline JSON), the chart mounts it at
+    # /etc/darwin/sanctions/denylist.json + passes --sanctions-denylist.
     denylist: ""  # raw JSON string; see docs for the shape
     existingSecret: ""
 

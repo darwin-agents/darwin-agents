@@ -119,6 +119,7 @@ Connect to a real EVM chain. Requires the [web3] extra. When omitted the in-memo
 | `--gas-tank-key` | `DARWIN_GAS_TANK_KEY` | — | Private key of a small ETH float that tops up each Darwin's CDP account with gas before the platform signs for it (--driver k8s). Env: DARWIN_GAS_TANK_KEY |
 | `--wallet-address` | `DARWIN_WALLET_ADDRESS` | — | Address a --wallet-provider watch wallet reads (no key; the platform signs). Env: DARWIN_WALLET_ADDRESS |
 | `--platform-fee-address` | `DARWIN_PLATFORM_FEE_ADDRESS` | — | Platform USDC address that accrued metering + harvest fees settle to (one transfer per maintenance pass). Env: DARWIN_PLATFORM_FEE_ADDRESS |
+| `--payout-cooldown-hours` | `DARWIN_PAYOUT_COOLDOWN_HOURS` | — | How long a newly set payout address must stand before a harvest or the closing sweep may pay it (production only; default 24, mainnet refuses less). Env: DARWIN_PAYOUT_COOLDOWN_HOURS |
 | `--wallet-state-dir` | `DARWIN_WALLET_STATE_DIR` | — | Directory for each real wallet's durable feed + accrual log (&lt;darwin_id&gt;.wallet.jsonl). Unset = in memory (lost on restart). Env: DARWIN_WALLET_STATE_DIR |
 | `--usdc-contract` | — | — | USDC ERC-20 contract address. Defaults to Base Sepolia or mainnet constant based on the RPC URL. |
 | `--chain-networks` | — | `base` | Comma-separated list of chains to enable, in preferred order: base, solana, stellar. Default: base only. With multiple chains, transfers route via MultiChainRouter. |
@@ -280,7 +281,7 @@ Optional platform services: drift detection, Merkle anchoring, omnibus wallet, K
 | `--moonpay-omnibus-address` | `MOONPAY_OMNIBUS_ADDRESS` | — | On-chain address where MoonPay-bought USDC lands (the platform omnibus deposit address). Env: MOONPAY_OMNIBUS_ADDRESS |
 | `--episodic-memory` | — | `deterministic` | One of: `deterministic`, `lancedb`. Per-Darwin episodic memory substrate (doc 03). 'deterministic' keeps the in-process EpisodicMemory the genome ships with (sim + cross-engine parity). 'lancedb' installs a LanceDbEpisodicMemory per Darwin under --lancedb-path with embeddings via the LiteLLM tier-embedding model. Default: deterministic. |
 | `--lancedb-path` | `DARWIN_LANCEDB_PATH` | — | Base directory for per-Darwin LanceDB tables (one subdir per darwin_id) when --episodic-memory lancedb. Env: DARWIN_LANCEDB_PATH |
-| `--lancedb-embedding-model` | — | — | LiteLLM model for episodic-memory embeddings (when --episodic-memory lancedb). Default: openai/text-embedding-3-small. |
+| `--lancedb-embedding-model` | — | — | LiteLLM model for episodic-memory embeddings (when --episodic-memory lancedb). Default: openai/tier-embedding through --litellm-url, else openai/text-embedding-3-small. |
 | `--maintenance-interval` | — | `86400.0` | Wall-clock gap between drive-loop maintenance runs (drift profile, Merkle anchor, omnibus reconciliation). Default 86400 (daily); set low for a soak. |
 
 ### `serve` — K8s driver (doc 08 production posture)

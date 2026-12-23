@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -684,12 +685,12 @@ def _build_real_factories(args: argparse.Namespace) -> dict:
         "DARWIN_LANCEDB_PATH"
     )
     if episodic_choice == "lancedb" and lancedb_path:
-        embed_model = (
-            getattr(args, "lancedb_embedding_model", None)
-            or "openai/text-embedding-3-small"
-        )
         litellm_base = getattr(args, "litellm_url", None) or os.environ.get(
             "DARWIN_LITELLM_URL"
+        )
+        # The proxy only serves its tier aliases (litellm.config.yaml).
+        embed_model = getattr(args, "lancedb_embedding_model", None) or (
+            "openai/tier-embedding" if litellm_base else "openai/text-embedding-3-small"
         )
         litellm_key = (
             getattr(args, "litellm_master_key", None)
@@ -744,13 +745,9 @@ def _build_real_factories(args: argparse.Namespace) -> dict:
                     kwargs["api_key"] = api_key
                 resp = _litellm.embedding(**kwargs)
                 if wallet is not None:
-                    try:
-                        cost = float(
-                            _litellm.completion_cost(completion_response=resp)
-                            or 0.0
-                        )
-                    except Exception:
-                        cost = 0.0
+                    from .adapters.litellm_transport import _extract_cost
+
+                    cost = _extract_cost(resp, _litellm.completion_cost)
                     if cost > 0.0:
                         # No try/except: a refused debit must propagate so the
                         # embedding fails closed (budget enforcement).
@@ -1785,7 +1782,19 @@ def _production_problems(args: argparse.Namespace) -> list[str]:
         problems.append("--enable-omnibus is not a v1 money rail")
     if getattr(args, "push_provider", "none") != "webpush":
         problems.append("--push-provider webpush required (owners must hear about escalations)")
+    if _is_mainnet(args) and _payout_cooldown_hours(args) < 24:
+        problems.append(
+            "--payout-cooldown-hours below 24 lets a hijacked session redirect "
+            "funds the same day (testnet staging only)"
+        )
     return problems
+
+
+def _payout_cooldown_hours(args: argparse.Namespace) -> float:
+    val = getattr(args, "payout_cooldown_hours", None)
+    if val is None:
+        val = os.environ.get("DARWIN_PAYOUT_COOLDOWN_HOURS") or 24.0
+    return float(val)
 
 
 def _is_checksum_address(addr: str) -> bool:
@@ -1822,6 +1831,35 @@ def _assert_production_ready(args: argparse.Namespace) -> None:
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         sys.exit(2)
+
+
+def _load_auth_tokens(store: Any, rows: list[dict]) -> None:
+    """``--auth-tokens`` is the whole token list. A token dropped from the
+    file stops working (its persisted copy kept it alive), and a kept token
+    keeps the Darwins it spawned (re-issuing it wiped those grants)."""
+    keep = {row["token"] for row in rows}
+    for token in getattr(store, "tokens", list)():
+        if token not in keep:
+            store.revoke(token)
+    for row in rows:
+        prev = store.lookup(row["token"])
+        store.issue(
+            row["token"],
+            scopes=set(row.get("scopes", [])),
+            owned_darwins=set(row.get("owned_darwins", []) or [])
+            | (prev.owned_darwins if prev else set()),
+            subject=row.get("subject"),
+        )
+
+
+def _restart_on_promotion() -> None:
+    """A follower that wins the lock mid-life (failover, rolling deploy) holds
+    stores it loaded at boot, stale since the old leader kept writing. Exit
+    gracefully (releasing the lock) so the orchestrator restarts us; the
+    fresh process boots as leader and takes the fleet over."""
+    print("promoted to leader: restarting to take over with fresh state",
+          file=sys.stderr)
+    os.kill(os.getpid(), signal.SIGTERM)
 
 
 def _serve(args: argparse.Namespace) -> int:
@@ -1944,6 +1982,8 @@ def _serve(args: argparse.Namespace) -> int:
         persistence_path=args.db if args.db else None,
         leader_election=leader_election,
         require_payout_address=_is_production(args),
+        payout_cooldown_seconds=_payout_cooldown_hours(args) * 3600.0,
+        on_promotion=_restart_on_promotion if leader_election is not None else None,
         sanctions_screener=sanctions,
         notification_sink=notification_sink,
         alert_sink=alert_sink,
@@ -1962,13 +2002,7 @@ def _serve(args: argparse.Namespace) -> int:
             print(f"failed to read {path}: {exc}", file=sys.stderr)
             return 2
         store = sup.persistent_token_store or InMemoryTokenStore()
-        for row in tokens:
-            store.issue(
-                row["token"],
-                scopes=set(row.get("scopes", [])),
-                owned_darwins=set(row.get("owned_darwins", []) or []),
-                subject=row.get("subject"),
-            )
+        _load_auth_tokens(store, tokens)
         token_store = store
 
     # Clerk auth — an alternative to --auth-tokens. When a Clerk issuer or
@@ -2192,6 +2226,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Platform USDC address that accrued metering + harvest fees "
              "settle to (one transfer per maintenance pass). Env: "
              "DARWIN_PLATFORM_FEE_ADDRESS",
+    )
+    wallet_group.add_argument(
+        "--payout-cooldown-hours", default=None, type=float, metavar="H",
+        help="How long a newly set payout address must stand before a "
+             "harvest or the closing sweep may pay it (production only; "
+             "default 24, mainnet refuses less). Env: "
+             "DARWIN_PAYOUT_COOLDOWN_HOURS",
     )
     wallet_group.add_argument(
         "--wallet-state-dir", default=None, metavar="DIR",
@@ -2760,7 +2801,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--lancedb-embedding-model", default=None, metavar="MODEL",
         help="LiteLLM model for episodic-memory embeddings (when "
              "--episodic-memory lancedb). "
-             "Default: openai/text-embedding-3-small.",
+             "Default: openai/tier-embedding through --litellm-url, "
+             "else openai/text-embedding-3-small.",
     )
     phase2_group.add_argument(
         "--maintenance-interval", default=86400.0, type=float,

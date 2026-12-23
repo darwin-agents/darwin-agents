@@ -15,16 +15,13 @@ metadata:
     {{- include "darwin-platform.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
-  # With HA on, followers serve /readyz=503 while a rolling restart
-  # cycles pods — the Service routes only to the leader. Without HA,
-  # Recreate prevents two writers from overlapping during an update.
+  # Recreate, HA or not. Without HA it keeps two writers from overlapping.
+  # With HA only the leader is ever Ready (/readyz=503 on followers), so a
+  # RollingUpdate's new pods never become Ready and the old leader is never
+  # replaced: every deploy hung (seen on kind). Recreate stops the old pods,
+  # the lock frees, and a new pod takes over within seconds.
   strategy:
-    type: {{ if $haEnabled }}RollingUpdate{{ else }}Recreate{{ end }}
-    {{- if $haEnabled }}
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
-    {{- end }}
+    type: Recreate
   selector:
     matchLabels:
       {{- include "darwin-platform.selectorLabels" . | nindent 6 }}
@@ -66,12 +63,20 @@ spec:
             - --db=/data/state.db
             {{- end }}
             {{- if .Values.auth.enabled }}
-            - --auth-tokens=/run/secrets/tokens.json
+            - --auth-tokens=/etc/darwin/auth/tokens.json
             {{- end }}
             {{- if $haEnabled }}
             - --leader-election
             {{- if .Values.leaderElection.lockKey }}
             - --leader-lock-key={{ .Values.leaderElection.lockKey }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.providers.sanctions }}
+            {{- if and .provider (ne .provider "local") }}
+            - --sanctions-provider={{ .provider }}
+            {{- end }}
+            {{- if .denylist }}
+            - --sanctions-denylist=/etc/darwin/sanctions/denylist.json
             {{- end }}
             {{- end }}
             {{- if .Values.walletProvider }}
@@ -243,8 +248,15 @@ spec:
               mountPath: /data
             {{- end }}
             {{- if .Values.auth.enabled }}
+            # Not /run/secrets: /var/run links there, and a read-only mount
+            # over it blocks the service-account token mount (pod won't start).
             - name: tokens
-              mountPath: /run/secrets
+              mountPath: /etc/darwin/auth
+              readOnly: true
+            {{- end }}
+            {{- if .Values.providers.sanctions.denylist }}
+            - name: sanctions-denylist
+              mountPath: /etc/darwin/sanctions
               readOnly: true
             {{- end }}
       volumes:
@@ -260,6 +272,14 @@ spec:
             items:
               - key: {{ .Values.auth.existingSecretKey | default "tokens.json" }}
                 path: tokens.json
+        {{- end }}
+        {{- if .Values.providers.sanctions.denylist }}
+        - name: sanctions-denylist
+          secret:
+            secretName: {{ include "darwin-platform.fullname" . }}-providers
+            items:
+              - key: sanctions-denylist.json
+                path: denylist.json
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

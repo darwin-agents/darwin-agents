@@ -60,3 +60,24 @@ def test_every_env_var_read_by_the_code_is_documented(repo, doc27):
         f"env vars read by src/ but documented nowhere: {undocumented} — "
         f"add them to {DOC27} or .env.example"
     )
+
+
+@pytest.mark.parametrize("config", [
+    "infra/docker/litellm.config.yaml",
+    "infra/terraform/envs/local/litellm.config.yaml",
+    "infra/terraform/envs/hetzner/litellm.config.yaml",
+])
+def test_every_litellm_model_is_priced(repo, config):
+    """A model litellm has no price for can't be metered to a Darwin's wallet
+    (``completion_cost`` fails) — and usually means the provider retired it,
+    as happened to gemini-2.0-flash."""
+    litellm = pytest.importorskip("litellm")
+    yaml = pytest.importorskip("yaml")
+
+    models = yaml.safe_load((repo / config).read_text())["model_list"]
+    unpriced = [
+        m["litellm_params"]["model"] for m in models
+        if m["litellm_params"]["model"] not in litellm.model_cost
+        and m["litellm_params"]["model"].split("/", 1)[1] not in litellm.model_cost
+    ]
+    assert not unpriced, f"{config}: no litellm price for {unpriced}"

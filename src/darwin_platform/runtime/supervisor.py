@@ -346,6 +346,10 @@ class _Handle:
     # write one (doc 05 death sequence). Idempotent guard.
     forensics_captured: bool = False
     task: asyncio.Task | None = None
+    # Set by kill() so the drive loop's heartbeat sleep ends at once and the
+    # genome halts within one tick, not one heartbeat (doc 09: <= 5s).
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    settle_at: float = 0.0  # next in-process settlement check (wall clock)
     # "<ExcType>: <msg>" once the drive loop crashed; cleared by resume().
     crashed: str | None = None
     # Paid orders (x402 storefront), when the storefront is on.
@@ -470,9 +474,15 @@ class Supervisor:
         pod_settle_min_usdc: float = 1.0,
         pod_sync_seconds: float = 5.0,
         # Production: harvests + sweeps may only go to the owner's payout
-        # address, and only once it has stood for ``PAYOUT_COOLDOWN_SECONDS``
+        # address, and only once it has stood for ``payout_cooldown_seconds``
         # (a hijacked session can't redirect a Darwin's funds on the spot).
         require_payout_address: bool = False,
+        payout_cooldown_seconds: float | None = None,
+        # Called when this follower wins the lock mid-life, instead of an
+        # in-place takeover: its stores were loaded at boot and went stale
+        # while the old leader wrote, so ``serve`` restarts the process to
+        # boot fresh as leader.
+        on_promotion: Callable[[], None] | None = None,
         # x402 storefront: every Darwin sells a paid report at this price,
         # paid through this facilitator. Either None = no storefront.
         store_price_usdc: float | None = None,
@@ -837,6 +847,11 @@ class Supervisor:
         self._gas_tank_checked_at: float | None = None
         self._gas_tank_alerted = False
         self._require_payout_address = bool(require_payout_address)
+        self._on_promotion = on_promotion
+        self._payout_cooldown_s = (
+            self.PAYOUT_COOLDOWN_SECONDS if payout_cooldown_seconds is None
+            else max(0.0, float(payout_cooldown_seconds))
+        )
         self._store_price_usdc = (
             float(store_price_usdc)
             if store_price_usdc and x402_facilitator is not None else None
@@ -1048,32 +1063,10 @@ class Supervisor:
         self._leader_started = True
         await self._leader.start()
         self._observed_leader_state = self._leader.is_leader
-        # Resume any alive Darwins persisted from a previous incarnation
-        # of this supervisor (doc 08 HA). Best-effort: a Darwin that
-        # cannot be reconstructed (e.g. missing manifest) is skipped, not
-        # crashed-on. Runs only when we hold leadership AND have a
-        # lifecycle store wired.
-        if self._leader.is_leader and self._lifecycle is not None:
-            try:
-                await self._resume_from_persistence()
-            except Exception:
-                # A bad row must not block the startup path; the audit
-                # log captures the failure for ops review.
-                pass
-        # K8s mode: re-adopt per-Darwin namespaces still running from a
-        # previous incarnation. Without this _k8s_handles starts empty after
-        # a restart, so every prior Darwin 404s while its orchestrator pod
-        # keeps running (and spending). Best-effort, leader-only.
-        if self._leader.is_leader and self._k8s_driver is not None:
-            try:
-                await self._reconcile_k8s()
-            except Exception:
-                pass
-        # Background reconciler: when leadership flips, cancel any
-        # running drive tasks (we lost the lock and shouldn't keep
-        # writing). On gain, we don't auto-resume previously-spawned
-        # Darwins — the operator re-spawns via the API once readiness
-        # routes traffic back to this pod.
+        if self._leader.is_leader:
+            await self._take_over_fleet()
+        # Background reconciler: on losing the lock stop driving the fleet;
+        # on gaining it take the fleet over (a follower promoted by failover).
         loop = asyncio.get_event_loop()
         self._leader_watch_task = loop.create_task(self._watch_leadership())
         # K8s fleet maintenance loop (docs 13/29/05): LLM-spend reconciliation,
@@ -1087,6 +1080,24 @@ class Supervisor:
             self._k8s_maintenance_task = loop.create_task(
                 self._k8s_maintenance_loop()
             )
+
+    async def _take_over_fleet(self) -> None:
+        """Become the fleet's supervisor (doc 08 HA): resume the persisted
+        alive Darwins (in-process) and re-adopt the per-Darwin namespaces
+        still running (k8s; otherwise they 404 while their pods keep running
+        and spending, unsettled). Runs at boot as leader and on every later
+        leadership gain. Best-effort: a Darwin that cannot be reconstructed
+        is skipped and audited, never blocks the takeover."""
+        if self._lifecycle is not None:
+            try:
+                await self._resume_from_persistence()
+            except Exception:
+                pass
+        if self._k8s_driver is not None:
+            try:
+                await self._reconcile_k8s()
+            except Exception:
+                pass
 
     async def _watch_leadership(self) -> None:
         # Tick frequency: the election impl already does its own
@@ -1103,13 +1114,20 @@ class Supervisor:
             if current == self._observed_leader_state:
                 continue
             self._observed_leader_state = current
-            if not current:
-                # Lost leadership: cancel every running drive task so we
-                # stop writing to the persistent store. The new leader
-                # picks up after the operator re-spawns.
-                for h in list(self._darwins.values()):
-                    if h.task is not None and not h.task.done():
-                        h.task.cancel()
+            if current:
+                if self._on_promotion is not None:
+                    self._on_promotion()
+                    return
+                await self._take_over_fleet()
+                continue
+            # Lost leadership: stop driving (the new leader resumes these
+            # from the persistent store) and forget the handles, so if we
+            # win the lock back the takeover resumes them afresh.
+            for did, h in list(self._darwins.items()):
+                if h.task is not None and not h.task.done():
+                    h.task.cancel()
+                if self._lifecycle is not None:
+                    self._darwins.pop(did, None)
 
     async def _k8s_maintenance_loop(self) -> None:
         """Drive fleet maintenance for K8s-hosted Darwins on the maintenance
@@ -1357,6 +1375,61 @@ class Supervisor:
             "amount": amount, "at": self._clock(), "tx": tx,
             "target": None if settled is None else float(settled) + amount,
         }
+
+    async def _settle_inproc(self, h: _Handle, *, force: bool = False) -> None:
+        """In-process twin of :meth:`_settle_k8s`: pay a real wallet's accrued
+        metering + fees to the fee address (the wallet keeps one settlement in
+        flight). Nothing called this, so in-process Darwins never paid."""
+        settle = getattr(h.stack.wallet, "settle", None)
+        if settle is None or (not force and self._clock() < h.settle_at):
+            return
+        h.settle_at = self._clock() + self._maintenance_interval
+        try:
+            await asyncio.to_thread(
+                settle, min_usdc=1e-6 if force else self._pod_settle_min_usdc,
+            )
+        except Exception as exc:  # noqa: BLE001 - retried next interval
+            self._audit.record(
+                actor="platform.supervisor", action="settlement_failed",
+                darwin_id=h.darwin_id, metadata={"reason": str(exc)[:200]},
+            )
+
+    async def _inproc_close_out(self, h: _Handle) -> None:
+        """In-process twin of :meth:`_k8s_close_out`, run once the genome has
+        halted: settle what's owed, then sweep the rest to the owner's payout
+        address if its cooldown has stood (else it stays harvestable)."""
+        wallet = h.stack.wallet
+        if getattr(wallet, "settle", None) is None:
+            return  # a fake wallet holds no real money
+        await self._settle_inproc(h, force=True)
+        row = self._lifecycle.get(h.darwin_id) if self._lifecycle is not None else None
+        dest = row.payout_address if row is not None else None
+        # ponytail: no retry once the cooldown stands (k8s retries in
+        # maintenance); the owner can still harvest while this process lives.
+        if not dest or self._payout_wait(row) > 0:
+            return
+        try:
+            # Net of what's owed but not yet confirmed: that stays behind.
+            rest = round(float(await asyncio.to_thread(wallet.balance_usdc)), 6)
+            if rest <= 0:
+                return
+            await asyncio.to_thread(
+                wallet.harvest_to_owner,
+                destination=dest, net_usdc=rest, fee_usdc=0.0,
+            )
+            self._audit.record(
+                actor="platform.supervisor", action="close_out_sweep",
+                darwin_id=h.darwin_id,
+                metadata={"destination": dest, "amount_usdc": rest},
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._audit.record(
+                actor="platform.supervisor", action="close_out_failed",
+                darwin_id=h.darwin_id, metadata={"reason": str(exc)[:200]},
+            )
+            self._fleet_alert("close_out_failed", {
+                "darwin_id": h.darwin_id, "reason": str(exc)[:200],
+            })
 
     async def _settled_snapshot(
         self, did: str, h: dict[str, Any], *, polls: int = 240, every_s: float = 0.25,
@@ -1910,7 +1983,36 @@ class Supervisor:
     async def status(self, darwin_id: str) -> DarwinStatus:
         if self._is_k8s(darwin_id):
             return await self._k8s_status(darwin_id)
+        if darwin_id not in self._darwins:
+            row = self._lifecycle.get(darwin_id) if self._lifecycle is not None else None
+            if row is not None and not row.alive:
+                return self._dead_status(row)
         return self._status(self._get(darwin_id))
+
+    def _mark_died(self, darwin_id: str, reason: str | None) -> None:
+        if self._lifecycle is not None:
+            try:
+                self._lifecycle.mark_died(darwin_id, reason=reason or "death")
+            except Exception:
+                pass
+
+    @staticmethod
+    def _dead_status(row: Any) -> DarwinStatus:
+        """A Darwin that died before this process started: not resumed, but
+        its owner keeps the death record (it used to 404 after a restart)."""
+        reason = row.kill_reason
+        if row.killed and not str(reason or "").startswith("killed:"):
+            reason = f"killed: {reason}"
+        return DarwinStatus(
+            darwin_id=row.darwin_id, generation=0, parent_id=row.parent_id,
+            l0_version="", birth_ts=row.spawned_at, spawned_at=row.spawned_at,
+            alive=False, paused=False, killed=bool(row.killed),
+            quarantined=bool(row.quarantined),
+            quarantine_reason=row.quarantine_reason, death_reason=reason,
+            balance_usdc=float(row.last_balance or 0.0), tick=0,
+            days_elapsed=0.0, open_escalations=0,
+            payout_address=row.payout_address,
+        )
 
     async def _k8s_status(self, darwin_id: str) -> DarwinStatus:
         """Build a DarwinStatus from the K8s driver's snapshot + the
@@ -3249,7 +3351,10 @@ class Supervisor:
         )
         return {
             "payout_address": address,
-            "usable_from": now + self.PAYOUT_COOLDOWN_SECONDS,
+            # Same rule _payout_wait enforces: no cooldown unless required.
+            "usable_from": now + (
+                self._payout_cooldown_s if self._require_payout_address else 0.0
+            ),
         }
 
     def _check_payout_destination(self, darwin_id: str, destination: str) -> None:
@@ -3260,11 +3365,18 @@ class Supervisor:
             raise SupervisorError("set a payout address before harvesting")
         if destination != row.payout_address:
             raise SupervisorError("harvests may only go to the Darwin's payout address")
-        wait = (row.payout_address_set_at or 0.0) + self.PAYOUT_COOLDOWN_SECONDS - self._clock()
+        wait = self._payout_wait(row)
         if wait > 0:
             raise SupervisorError(
                 f"the payout address was set recently; usable in {wait / 3600:.1f}h"
             )
+
+    def _payout_wait(self, row: Any) -> float:
+        """Seconds until ``row``'s payout address may receive funds (<= 0:
+        usable now). Only production enforces the cooldown."""
+        if not self._require_payout_address:
+            return 0.0
+        return (row.payout_address_set_at or 0.0) + self._payout_cooldown_s - self._clock()
 
     async def _harvest_k8s(
         self, did: str, *, amount_usdc: float, destination: str, actor: str,
@@ -3313,7 +3425,10 @@ class Supervisor:
     async def _k8s_close_out(self, did: str) -> None:
         """On death: settle what's accrued, then sweep the rest to the
         owner's payout address when one is set (else it stays in the wallet,
-        harvestable). Once per Darwin; audited + paged on failure."""
+        harvestable). A payout address still in its cooldown is not swept to
+        yet — kill must not bypass the harvest rule — the maintenance pass
+        retries once it has stood. Once per Darwin; audited + paged on
+        failure."""
         h = self._k8s_handles.get(did)
         if h is None or h.get("closed_out") or self._pod_signer_factory is None:
             return
@@ -3323,6 +3438,9 @@ class Supervisor:
             row = self._lifecycle.get(did) if self._lifecycle is not None else None
             dest = row.payout_address if row is not None else None
             rest = round(float(snap.get("balance_usdc") or 0.0), 6)
+            if dest and rest > 0 and self._payout_wait(row) > 0:
+                h["closed_out"] = False  # sweep once the cooldown has passed
+                return
             if dest and rest > 0:
                 await self._pod_transfer(
                     did, to=dest, amount_usdc=rest, purpose="sweep",
@@ -4033,6 +4151,7 @@ class Supervisor:
             annotate_span_with_runtime(s, h.runtime)
             h.killed = True
             h.stack.kill.flip(reason)
+            h.wake.set()
             # Cut egress at the proxy in parallel with the kill flag.
             await self._cut_egress(darwin_id, reason=reason)
             # Revoke the per-Darwin LiteLLM virtual key (doc 13) so the dead
@@ -5198,6 +5317,10 @@ class Supervisor:
             darwin_id in self._darwins
             or darwin_id in self._k8s_handles
             or self._lineage_registry.has(darwin_id)
+            or (
+                self._lifecycle is not None
+                and self._lifecycle.get(darwin_id) is not None
+            )
         )
 
     def known_darwin(self, darwin_id: str) -> bool:
@@ -5632,6 +5755,7 @@ class Supervisor:
                     reason=getattr(snap, "death_reason", None) or "death",
                     actor="platform.maintenance",
                 )
+                self._mark_died(did, getattr(snap, "death_reason", None))
                 await self._k8s_close_out(did)
         # LLM per-key spend (doc 13).
         self._reconcile_llm_from_snapshots(snaps)
@@ -6155,9 +6279,14 @@ class Supervisor:
                 # the per-cycle check is a cheap timestamp compare; the
                 # work only fires once per maintenance interval.
                 self._run_maintenance(handle)
+                await self._settle_inproc(handle)
                 if not runtime.state.alive:
                     break
-                await asyncio.sleep(self._heartbeat)
+                try:
+                    await asyncio.wait_for(handle.wake.wait(), self._heartbeat)
+                except asyncio.TimeoutError:
+                    pass
+                handle.wake.clear()
             # The loop exited because the organism stopped being alive —
             # natural death (bankruptcy) or a kill the genome has now halted
             # on. Snapshot the soma for post-mortem forensics before the
@@ -6165,6 +6294,13 @@ class Supervisor:
             self._capture_death_forensics(
                 handle, reason=runtime.state.death_reason or "death",
             )
+            # Without this a bankrupt Darwin's row stayed alive and the next
+            # restart resurrected it, ticking and spending again. A kill
+            # (owner: persisted by kill(); shutdown: not a death) sets killed.
+            if not handle.killed:
+                self._mark_died(handle.darwin_id, runtime.state.death_reason)
+            if not self._closed:  # a death, not a shutdown
+                await self._inproc_close_out(handle)
         except asyncio.CancelledError:
             # Best-effort: try to halt cleanly. The kill flag may already be
             # set; if not, set it so the genome anchors a final record on its

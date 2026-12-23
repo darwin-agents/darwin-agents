@@ -359,6 +359,31 @@ def test_cost_extraction_uses_completion_cost_when_usage_missing():
     assert calls, "completion_cost fallback was not invoked"
 
 
+def test_cost_extraction_reads_the_proxy_cost_header():
+    """Through the LiteLLM proxy the response names the tier alias, which
+    no price table knows, so completion_cost fails; the proxy's own priced
+    cost header must be billed instead of a silent $0."""
+    w = FakeWallet(opening_usdc=10.0, clock=lambda: 0.0)
+    stub = _CompletionStub()
+    resp = _FakeResponse("ok", cost=None)
+    resp._hidden_params = {"additional_headers": {
+        "llm_provider-x-litellm-response-cost": "0.004",
+    }}
+    stub.set("openai/tier-reasoning", resp)
+    t = LiteLLMTransport(
+        wallet=w,
+        tier_mappings={"reasoning": TierMapping(models=("openai/tier-reasoning",))},
+        markup_rate=0.10,
+        litellm_completion=stub,
+        litellm_completion_cost=lambda **_: (_ for _ in ()).throw(
+            RuntimeError("This model isn't mapped yet. model=tier-reasoning")
+        ),
+    )
+    out = t.complete("reasoning", {"task": "plan"})
+    assert out["cost_usdc"] == pytest.approx(0.004)
+    assert w.balance_usdc() == pytest.approx(10.0 - 0.004 * 1.10)
+
+
 def test_cost_extraction_returns_zero_when_unknown():
     """If neither path yields a cost, the adapter returns 0 rather than
     crash. Real platform should monitor for this case — it's a data gap."""
